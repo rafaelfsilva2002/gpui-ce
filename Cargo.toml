@@ -1,0 +1,26 @@
+# The crates of gpui-ce 0.3.0 as published on crates.io; see JUNGLE.md.
+[workspace]
+resolver = "3"
+members = [
+    "crates/gpui",
+    "crates/gpui_apple",
+    "crates/gpui_ce_parley",
+    "crates/gpui_ce_util",
+    "crates/gpui_collections",
+    "crates/gpui_derive_refineable",
+    "crates/gpui_elements",
+    "crates/gpui_ios",
+    "crates/gpui_linux",
+    "crates/gpui_macos",
+    "crates/gpui_macros",
+    "crates/gpui_mobile",
+    "crates/gpui_platform",
+    "crates/gpui_refineable",
+    "crates/gpui_render",
+    "crates/gpui_scheduler",
+    "crates/gpui_shared_string",
+    "crates/gpui_sum_tree",
+    "crates/gpui_web",
+    "crates/gpui_wgpu",
+    "crates/gpui_windows",
+]
