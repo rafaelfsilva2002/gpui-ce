@@ -8,8 +8,14 @@ use smallvec::SmallVec;
 use strum::IntoEnumIterator as _;
 
 use gpui::{
-    ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat, hash,
+    ClipboardEntry, ClipboardItem, ClipboardString, ExternalContent, ExternalImage, ExternalPaths,
+    ExternalText, Image, ImageFormat, hash,
 };
+
+/// A link's pasteboard type (`NSPasteboardTypeURL`).
+const LINK_TYPE: &str = "public.url";
+/// Plain text's pasteboard type, as other applications write it.
+const TEXT_TYPE: &str = "public.utf8-plain-text";
 
 pub struct Pasteboard {
     inner: Retained<NSPasteboard>,
@@ -36,7 +42,7 @@ impl Pasteboard {
         inner.map(Self::new)
     }
 
-    fn new(inner: Retained<NSPasteboard>) -> Self {
+    pub(crate) fn new(inner: Retained<NSPasteboard>) -> Self {
         Self {
             inner,
             text_hash_type: NSString::from_str("zed-text-hash"),
@@ -83,6 +89,48 @@ impl Pasteboard {
         }
 
         None
+    }
+
+    /// What a drag without file paths carries, read in the order a drop most likely
+    /// means it: a picture's bytes, then a link, then a text. [`Pasteboard::read`] reads
+    /// the text first, which would take a picture dragged from a browser for its address.
+    pub(crate) fn read_drop_content(&self) -> Option<ExternalContent> {
+        let picture = ImageFormat::iter()
+            .filter_map(|format| self.read_image(format))
+            .flat_map(|item| item.entries)
+            .find_map(|entry| match entry {
+                ClipboardEntry::Image(image) => Some(image),
+                ClipboardEntry::String(_) | ClipboardEntry::ExternalPaths(_) => None,
+            });
+        if let Some(picture) = picture {
+            return Some(ExternalContent::Image(ExternalImage(picture)));
+        }
+        let read_text = |kind: &str| {
+            let kind = NSString::from_str(kind);
+            let has_kind = self
+                .inner
+                .types()
+                .is_some_and(|types| types.iter().any(|known| known.isEqualToString(&kind)));
+            let bytes = has_kind.then(|| self.data_for_type(&kind)).flatten()?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            (!text.trim().is_empty()).then_some(text)
+        };
+        if let Some(link) = read_text(LINK_TYPE) {
+            let text = link.trim().to_string();
+            return Some(ExternalContent::Text(ExternalText { text, is_url: true }));
+        }
+        let text = read_text(TEXT_TYPE)?;
+        Some(ExternalContent::Text(ExternalText {
+            text,
+            is_url: false,
+        }))
+    }
+
+    /// The pasteboard types [`Pasteboard::read_drop_content`] reads.
+    pub(crate) fn drop_content_types() -> Vec<Retained<NSString>> {
+        let pictures = ImageFormat::iter().map(|format| UTType::from(format).0);
+        let words = [LINK_TYPE, TEXT_TYPE].map(NSString::from_str);
+        pictures.chain(words).collect()
     }
 
     fn read_image(&self, format: ImageFormat) -> Option<ClipboardItem> {
@@ -445,6 +493,68 @@ mod tests {
             }
             other => panic!("expected String, got {:?}", other),
         }
+    }
+
+    fn put(pasteboard: &Pasteboard, kind: &str, bytes: &[u8]) {
+        let data = NSData::with_bytes(bytes);
+        let kind = NSString::from_str(kind);
+        assert!(pasteboard.inner.setData_forType(Some(&data), &kind));
+    }
+
+    #[test]
+    fn test_drop_content_prefers_a_picture_to_its_link_and_text() {
+        let (_guard, pasteboard) = unique_pasteboard!();
+        assert_eq!(pasteboard.read_drop_content(), None);
+        pasteboard.inner.clearContents();
+        put(&pasteboard, "public.png", b"\x89PNG picture");
+        put(&pasteboard, LINK_TYPE, b"https://example.com/picture.png");
+        put(
+            &pasteboard,
+            "public.utf8-plain-text",
+            b"https://example.com/picture.png",
+        );
+        match pasteboard.read_drop_content() {
+            Some(ExternalContent::Image(ExternalImage(image))) => {
+                assert_eq!(image.format, ImageFormat::Png);
+                assert_eq!(image.bytes, b"\x89PNG picture");
+            }
+            other => panic!("expected a picture, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_drop_content_reads_a_link_before_its_text() {
+        let (_guard, pasteboard) = unique_pasteboard!();
+        pasteboard.inner.clearContents();
+        put(&pasteboard, LINK_TYPE, b"https://example.com/");
+        put(&pasteboard, "public.utf8-plain-text", b"Example");
+        let link = ExternalText {
+            text: "https://example.com/".to_string(),
+            is_url: true,
+        };
+        assert_eq!(
+            pasteboard.read_drop_content(),
+            Some(ExternalContent::Text(link))
+        );
+    }
+
+    #[test]
+    fn test_drop_content_reads_a_text() {
+        let (_guard, pasteboard) = unique_pasteboard!();
+        pasteboard.inner.clearContents();
+        put(
+            &pasteboard,
+            "public.utf8-plain-text",
+            "olá, mundo".as_bytes(),
+        );
+        let text = ExternalText {
+            text: "olá, mundo".to_string(),
+            is_url: false,
+        };
+        assert_eq!(
+            pasteboard.read_drop_content(),
+            Some(ExternalContent::Text(text))
+        );
     }
 
     #[test]

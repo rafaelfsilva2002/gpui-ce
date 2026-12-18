@@ -94,6 +94,14 @@ fn filenames_pboard_type() -> Retained<NSString> {
     ns_string("NSFilenamesPboardType")
 }
 
+/// What a dragged file's icon is drawn for: its extension, or plain data without one.
+fn file_type_of(path: &std::path::Path) -> String {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_string())
+        .unwrap_or_else(|| "public.data".to_string())
+}
+
 fn invalid_ns_range() -> NSRange {
     NSRange::new(NSNotFound as usize, 0)
 }
@@ -927,6 +935,8 @@ struct MacWindowState {
     keystroke_for_do_command: Option<Keystroke>,
     do_command_handled: Option<bool>,
     external_files_dragged: bool,
+    // The files another application promised in the drag over the window, until it drops.
+    promised_drop: Option<crate::drag_content::PromisedDrop>,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
     // When true, the whole content view is reported as app-owned titlebar content via
@@ -1321,10 +1331,8 @@ impl MacWindow {
                 target_screen,
             );
             assert!(!native_window.is_null());
-            let filenames_type = filenames_pboard_type();
-            let dragged_types: ObjcId =
-                msg_send![class!(NSArray), arrayWithObject: &*filenames_type];
-            let () = msg_send![native_window, registerForDraggedTypes: dragged_types];
+            let dragged_types = crate::drag_content::dragged_types();
+            let () = msg_send![native_window, registerForDraggedTypes: &*dragged_types];
             let () = msg_send![
                 native_window,
                 setReleasedWhenClosed: Bool::new(false)
@@ -1376,6 +1384,7 @@ impl MacWindow {
                 keystroke_for_do_command: None,
                 do_command_handled: None,
                 external_files_dragged: false,
+                promised_drop: None,
                 first_mouse: false,
                 app_owns_titlebar_drag,
                 fullscreen_restore_bounds: Bounds::default(),
@@ -2510,8 +2519,11 @@ impl PlatformWindow for MacWindow {
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
         use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
 
-        let ExternalDragPayload::Files(paths) = payload;
-        if paths.entries().is_empty() {
+        let is_empty = match payload {
+            ExternalDragPayload::Files(paths) => paths.entries().is_empty(),
+            ExternalDragPayload::FilePromises(promises) => promises.is_empty(),
+        };
+        if is_empty {
             log::warn!("start_external_drag declined: no paths");
             return false;
         }
@@ -2546,24 +2558,52 @@ impl PlatformWindow for MacWindow {
                 NSSize::new(32., 32.),
             );
 
-            for (path, is_directory) in paths.entries() {
-                // Preserve non-UTF-8 paths
-                let Ok(path_bytes) = CString::new(path.as_os_str().as_bytes()) else {
-                    log::warn!("start_external_drag skipped path containing an interior nul byte");
-                    continue;
-                };
+            // What each item puts on the pasteboard, and the file type its icon is drawn for.
+            let mut writers: Vec<(Retained<ProtocolObject<dyn NSPasteboardWriting>>, String)> =
+                Vec::new();
+            match payload {
+                ExternalDragPayload::Files(paths) => {
+                    for (path, is_directory) in paths.entries() {
+                        // Preserve non-UTF-8 paths
+                        let Ok(path_bytes) = CString::new(path.as_os_str().as_bytes()) else {
+                            log::warn!(
+                                "start_external_drag skipped path containing an interior nul byte"
+                            );
+                            continue;
+                        };
 
-                let path_bytes = NonNull::new_unchecked(path_bytes.as_ptr().cast_mut());
-                let url = NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
-                    path_bytes,
-                    *is_directory,
-                    None,
-                );
+                        let path_bytes = NonNull::new_unchecked(path_bytes.as_ptr().cast_mut());
+                        let url =
+                            NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
+                                path_bytes,
+                                *is_directory,
+                                None,
+                            );
+                        let file_type = if *is_directory {
+                            "public.folder".to_string()
+                        } else {
+                            file_type_of(path)
+                        };
+                        writers.push((ProtocolObject::from_retained(url), file_type));
+                    }
+                }
+                ExternalDragPayload::FilePromises(promises) => {
+                    for promise in promises {
+                        let provider = crate::drag_content::file_promise_provider(promise);
+                        // SAFETY: NSFilePromiseProvider conforms to NSPasteboardWriting.
+                        let writer = Retained::cast_unchecked::<
+                            ProtocolObject<dyn NSPasteboardWriting>,
+                        >(provider);
+                        let file_type = file_type_of(std::path::Path::new(promise.file_name()));
+                        writers.push((writer, file_type));
+                    }
+                }
+            }
 
-                let pasteboard_writer = ProtocolObject::<dyn NSPasteboardWriting>::from_ref(&*url);
+            for (pasteboard_writer, file_type) in writers {
                 let item = NSDraggingItem::initWithPasteboardWriter(
                     NSDraggingItem::alloc(),
-                    pasteboard_writer,
+                    &pasteboard_writer,
                 );
 
                 // Resolve drag images lazily via `imageComponentsProvider` (Apple's
@@ -2572,14 +2612,6 @@ impl PlatformWindow for MacWindow {
                 // mounts, or iCloud for every selected path and beachball drag startup.
                 // `iconForFileType:` is deprecated in favor of `iconForContentType:`,
                 // but the replacement requires macOS 11 and we target 10.15.
-                let file_type = if *is_directory {
-                    "public.folder".to_string()
-                } else {
-                    path.extension()
-                        .and_then(|extension| extension.to_str())
-                        .map(|extension| extension.to_string())
-                        .unwrap_or_else(|| "public.data".to_string())
-                };
                 let provider = RcBlock::new(move || {
                     let component = NSDraggingImageComponent::draggingImageComponentWithKey(
                         NSDraggingImageComponentIconKey,
@@ -3999,8 +4031,18 @@ unsafe extern "C" fn dragging_entered(
     let is_source_window = is_drag_from_this_window(this, dragging_info);
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
-    let paths = external_paths_from_event(dragging_info);
-    if let Some(event) = paths.map(|paths| FileDropEvent::Entered { position, paths })
+    let event = match external_paths_from_event(dragging_info) {
+        Some(paths) => Some(FileDropEvent::Entered { position, paths }),
+        // SAFETY: AppKit passes a valid NSDraggingInfo to draggingEntered:.
+        None => {
+            unsafe { crate::drag_content::read_dragged_content(dragging_info, !is_source_window) }
+                .map(|(content, promised)| {
+                    window_state.lock().promised_drop = promised;
+                    FileDropEvent::ContentEntered { position, content }
+                })
+        }
+    };
+    if let Some(event) = event
         && send_file_drop_event(window_state, event)
     {
         if is_source_window {
@@ -4032,6 +4074,7 @@ unsafe extern "C" fn dragging_updated(
 
 unsafe extern "C" fn dragging_exited(this: &Objc2Object, _: Sel, _: ObjcId) {
     let window_state = unsafe { get_window_state(this) };
+    window_state.lock().promised_drop = None;
     send_file_drop_event(window_state, FileDropEvent::Exited);
 }
 
@@ -4042,10 +4085,13 @@ unsafe extern "C" fn perform_drag_operation(
 ) -> Bool {
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
-    Bool::new(send_file_drop_event(
-        window_state,
-        FileDropEvent::Submit { position },
-    ))
+    let promised = window_state.lock().promised_drop.take();
+    let taken = send_file_drop_event(window_state, FileDropEvent::Submit { position });
+    // The window already holds the promise; the files are asked for only now that it dropped.
+    if let Some(promised) = promised {
+        crate::drag_content::receive_promised_files(promised);
+    }
+    Bool::new(taken)
 }
 
 fn external_paths_from_event(dragging_info: *mut Objc2Object) -> Option<ExternalPaths> {
@@ -4160,7 +4206,7 @@ fn send_file_drop_event(
     file_drop_event: FileDropEvent,
 ) -> bool {
     let external_files_dragged = match file_drop_event {
-        FileDropEvent::Entered { .. } => Some(true),
+        FileDropEvent::Entered { .. } | FileDropEvent::ContentEntered { .. } => Some(true),
         FileDropEvent::Exited | FileDropEvent::Ended => Some(false),
         _ => None,
     };

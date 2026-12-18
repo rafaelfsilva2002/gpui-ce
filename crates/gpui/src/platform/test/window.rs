@@ -60,7 +60,7 @@ pub(crate) struct TestWindowState {
     is_fullscreen: bool,
     scale_factor: f32,
     appearance: WindowAppearance,
-    external_drag_files: Vec<(PathBuf, bool)>,
+    external_drags: Vec<crate::ExternalDragPayload>,
     start_external_drag_result: bool,
 }
 
@@ -145,7 +145,7 @@ impl TestWindow {
             // Preserve the test platform's historical 2x default.
             scale_factor: 2.0,
             appearance: WindowAppearance::Light,
-            external_drag_files: Vec::new(),
+            external_drags: Vec::new(),
             start_external_drag_result: false,
         })))
     }
@@ -338,7 +338,20 @@ impl TestWindow {
     ///
     /// Each entry pairs a path with `true` if it is a directory.
     pub fn external_drag_files(&self) -> Vec<(PathBuf, bool)> {
-        self.0.lock().external_drag_files.clone()
+        let state = self.0.lock();
+        let files = state
+            .external_drags
+            .iter()
+            .filter_map(|payload| match payload {
+                crate::ExternalDragPayload::Files(paths) => Some(paths.entries()),
+                crate::ExternalDragPayload::FilePromises(_) => None,
+            });
+        files.flatten().cloned().collect()
+    }
+
+    /// Returns every payload GPUI offered in external drags, in order.
+    pub fn external_drags(&self) -> Vec<crate::ExternalDragPayload> {
+        self.0.lock().external_drags.clone()
     }
 
     /// Sets the value that `start_external_drag` returns. The default is `false`.
@@ -645,11 +658,7 @@ impl PlatformWindow for TestWindow {
 
     fn start_external_drag(&self, payload: &crate::ExternalDragPayload) -> bool {
         let mut state = self.0.lock();
-        match payload {
-            crate::ExternalDragPayload::Files(paths) => {
-                state.external_drag_files.extend_from_slice(paths.entries());
-            }
-        }
+        state.external_drags.push(payload.clone());
         state.start_external_drag_result
     }
 

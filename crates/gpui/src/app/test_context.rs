@@ -1033,6 +1033,19 @@ impl VisualTestContext {
         self.cx.test_window(self.window).virtual_keyboard_requests()
     }
 
+    /// Returns every payload this window offered the platform for a drag leaving it, in order.
+    pub fn external_drags(&self) -> Vec<crate::ExternalDragPayload> {
+        self.cx.test_window(self.window).external_drags()
+    }
+
+    /// Sets whether the platform takes a drag that leaves this window. The default is `false`:
+    /// the payload is recorded and the drag stays inside the window.
+    pub fn set_start_external_drag_result(&self, result: bool) {
+        self.cx
+            .test_window(self.window)
+            .set_start_external_drag_result(result);
+    }
+
     /// Runs `f` with the window and the app. This doesn't run pending tasks.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
         self.cx

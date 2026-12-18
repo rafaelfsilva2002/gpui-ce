@@ -1,9 +1,20 @@
 use crate::{
-    Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent, Modifiers, Pixels,
-    Point, Render, TouchDragEvent, Window, point, seal::Sealed,
+    Bounds, Capslock, Context, Empty, Image, IntoElement, Keystroke, LongPressEvent, Modifiers,
+    Pixels, Point, Render, TouchDragEvent, Window, point, seal::Sealed,
+};
+use futures::{
+    FutureExt as _,
+    channel::oneshot,
+    future::{BoxFuture, Shared},
 };
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
+use std::{
+    any::Any,
+    fmt::Debug,
+    ops::Deref,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 /// A platform input event that GPUI can dispatch to a window.
 ///
@@ -846,13 +857,217 @@ impl ExternalPaths {
     }
 }
 
+/// Something other than files on disk dragged onto the window from another
+/// application, as [`FileDropEvent::ContentEntered`] carries it.
+///
+/// While it is over the window, the drag's value is the variant's inner type, so
+/// a drop target names that type: `on_drop::<ExternalText>`, `on_drop::<ExternalImage>`
+/// or `on_drop::<PromisedFiles>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalContent {
+    /// A text or a link.
+    Text(ExternalText),
+    /// A picture's encoded bytes.
+    Image(ExternalImage),
+    /// Files the source application writes only once they are dropped.
+    PromisedFiles(PromisedFiles),
+}
+
+/// A text or a link dragged onto the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalText {
+    /// The text, or the link's address.
+    pub text: String,
+    /// Whether the source offered it as a link.
+    pub is_url: bool,
+}
+
+impl Render for ExternalText {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // the platform draws the dragged content
+        Empty
+    }
+}
+
+/// A picture's encoded bytes dragged onto the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalImage(pub Image);
+
+impl Render for ExternalImage {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+/// Files another application promised to write once they are dropped on the
+/// window, such as a picture dragged out of a web browser.
+///
+/// The files do not exist while the drag is over the window. After the drop,
+/// [`PromisedFiles::paths`] resolves to where the source wrote them, or to no
+/// paths when the drag left or the source wrote nothing. The files are kept
+/// only while this value, or a clone of it, is held: read or copy them first.
+#[derive(Clone)]
+pub struct PromisedFiles {
+    count: usize,
+    paths: Shared<BoxFuture<'static, Vec<PathBuf>>>,
+    folder: Arc<PromisedFolder>,
+}
+
+/// The side of [`PromisedFiles`] that says where the files were written.
+#[derive(Debug)]
+pub struct PromisedFilesWriter {
+    sender: oneshot::Sender<Vec<PathBuf>>,
+    folder: Arc<PromisedFolder>,
+}
+
+/// The folder a platform wrote promised files into, removed with them once
+/// neither the promise nor its writer is held.
+#[derive(Debug, Default)]
+struct PromisedFolder(Mutex<Option<PathBuf>>);
+
+impl Drop for PromisedFolder {
+    fn drop(&mut self) {
+        let folder = self
+            .0
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(folder) = folder {
+            // A folder already gone, or one that cannot be removed, has nobody to tell.
+            std::fs::remove_dir_all(folder).ok();
+        }
+    }
+}
+
+impl PromisedFiles {
+    /// Creates a promise of `count` files and the writer that fulfills it. A
+    /// writer dropped without [`PromisedFilesWriter::finish`] resolves the paths
+    /// to none.
+    pub fn new(count: usize) -> (Self, PromisedFilesWriter) {
+        let (sender, receiver) = oneshot::channel();
+        let paths = receiver.map(Result::unwrap_or_default).boxed().shared();
+        let folder = Arc::new(PromisedFolder::default());
+        let writer = PromisedFilesWriter {
+            sender,
+            folder: folder.clone(),
+        };
+        (
+            Self {
+                count,
+                paths,
+                folder,
+            },
+            writer,
+        )
+    }
+
+    /// How many files the source promised.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Resolves to the paths of the files the source wrote, once all were written.
+    pub fn paths(&self) -> impl Future<Output = Vec<PathBuf>> + Send + 'static {
+        self.paths.clone()
+    }
+}
+
+impl PromisedFilesWriter {
+    /// Says the files are written into `folder`, a folder of the platform's own,
+    /// which is removed with everything in it once the promise, every clone of
+    /// it and this writer are dropped.
+    pub fn keep_in(&self, folder: PathBuf) {
+        *self.folder.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(folder);
+    }
+
+    /// Says where the promised files were written.
+    pub fn finish(self, paths: Vec<PathBuf>) {
+        // The receiving side may be gone; nobody is left to tell.
+        self.sender.send(paths).ok();
+    }
+}
+
+impl Debug for PromisedFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromisedFiles")
+            .field("count", &self.count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for PromisedFiles {
+    fn eq(&self, other: &Self) -> bool {
+        self.paths.ptr_eq(&other.paths)
+    }
+}
+
+impl Eq for PromisedFiles {}
+
+impl Render for PromisedFiles {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
 /// The content of a drag that leaves the window and becomes a native drag
 /// session handed to the operating system.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum ExternalDragPayload {
     /// Files on disk, offered to the platform as an outbound file drag.
     Files(FileDragPaths),
+    /// Files written only when the receiving application asks for them, such as
+    /// a file that is downloaded when it is dropped in a file manager.
+    FilePromises(Vec<FilePromise>),
 }
+
+/// A file offered to another application without existing yet: the receiver
+/// picks a destination and the platform calls [`FilePromise::write_to`] there.
+#[derive(Clone)]
+pub struct FilePromise {
+    file_name: String,
+    write: Arc<dyn Fn(&Path) -> anyhow::Result<()> + Send + Sync>,
+}
+
+impl FilePromise {
+    /// Promises a file named `file_name`, which `write` creates at the path it is
+    /// given. Platforms call `write` off the main thread, and it may block until
+    /// the file's content is available.
+    pub fn new(
+        file_name: impl Into<String>,
+        write: impl Fn(&Path) -> anyhow::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            file_name: file_name.into(),
+            write: Arc::new(write),
+        }
+    }
+
+    /// The name the file is offered under.
+    pub fn file_name(&self) -> &str {
+        &self.file_name
+    }
+
+    /// Writes the file at `destination`, the full path the receiver chose.
+    pub fn write_to(&self, destination: &Path) -> anyhow::Result<()> {
+        (self.write)(destination)
+    }
+}
+
+impl Debug for FilePromise {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FilePromise")
+            .field("file_name", &self.file_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for FilePromise {
+    fn eq(&self, other: &Self) -> bool {
+        self.file_name == other.file_name && Arc::ptr_eq(&self.write, &other.write)
+    }
+}
+
+impl Eq for FilePromise {}
 
 /// The files for a native file drag, each paired with whether it is a directory.
 ///
@@ -893,6 +1108,15 @@ pub enum FileDropEvent {
         position: Point<Pixels>,
         /// The paths of the files being dragged.
         paths: ExternalPaths,
+    },
+    /// Content other than files entered the window: a text, a link, a picture or
+    /// promised files. It continues with `Pending`, `Submit` or `Exited` like
+    /// `Entered`.
+    ContentEntered {
+        /// The pointer position in window coordinates, in logical pixels.
+        position: Point<Pixels>,
+        /// What is being dragged.
+        content: ExternalContent,
     },
     /// The drag moved over the window.
     Pending {

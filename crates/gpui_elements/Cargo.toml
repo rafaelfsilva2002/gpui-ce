@@ -44,6 +44,10 @@ name = "editable_text_looks"
 path = "tests/editable_text_looks.rs"
 
 [[test]]
+name = "external_content"
+path = "tests/external_content.rs"
+
+[[test]]
 name = "inline_text"
 path = "tests/inline_text.rs"
 

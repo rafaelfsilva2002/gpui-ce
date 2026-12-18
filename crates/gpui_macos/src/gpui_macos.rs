@@ -6,6 +6,7 @@
 
 mod display;
 mod display_link;
+mod drag_content;
 mod events;
 mod haptic_feedback;
 mod keyboard;
