@@ -493,6 +493,7 @@ impl DirectXRenderer {
         let resources = self.resources.as_mut().context("resources missing")?;
         resources.retain_surface_views(&scene.surfaces);
 
+        resources.release_unneeded(requirements);
         if requirements.uses_path_target {
             resources.ensure_path_resources(device)?;
         }
@@ -1539,6 +1540,27 @@ impl DirectXResources {
         self.blur = None;
         self.viewport = viewport;
         Ok(())
+    }
+
+    /// Drops the window-sized targets this scene does not draw into, so one faded element or
+    /// one path does not hold them for the window's life. D3D11 keeps a resource alive while
+    /// work still in flight uses it.
+    fn release_unneeded(&mut self, requirements: &ScenePlanRequirements) {
+        if !requirements.uses_path_target {
+            self.path = None;
+        }
+        if !requirements.uses_offscreen_target {
+            self.blur = None;
+        }
+        if let Some(blur) = self.blur.as_mut() {
+            if !requirements.uses_blur_target {
+                blur.scratch = None;
+            }
+            if requirements.backdrop_filter_count == 0 || requirements.isolated_target_count == 0 {
+                blur.snapshot = None;
+            }
+            blur.groups.truncate(requirements.isolated_target_count);
+        }
     }
 
     fn ensure_blur_resources(

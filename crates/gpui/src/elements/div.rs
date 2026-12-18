@@ -3612,7 +3612,9 @@ impl Interactivity {
                     // Register the container inside its tab group so `focus_next` enters
                     // its own children. Outside the group, it would sort ahead of the
                     // items in every sibling group and enter the first group instead.
-                    if let Some(focus_handle) = &self.tracked_focus_handle {
+                    if let Some(focus_handle) = &self.tracked_focus_handle
+                        && !window.is_inert()
+                    {
                         window.next_frame.tab_stops.insert(focus_handle);
                     }
 

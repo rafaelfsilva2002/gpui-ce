@@ -1315,6 +1315,8 @@ pub(crate) struct DeferredDraw {
     absolute_offset: Point<Pixels>,
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
+    /// Whether it was deferred from inside [`Window::with_inert`], so it stays inert.
+    inert: bool,
     /// The window input and focus its element read while drawing. Its view can be kept as drawn
     /// while what it read stays the same, though the element draws outside that view's drawing.
     input: Option<crate::view::InputSnapshot>,
@@ -1736,6 +1738,8 @@ pub struct Window {
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
     next_hitbox_id: HitboxId,
+    /// Set while what is drawn takes no input (`Window::with_inert`).
+    inert: bool,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
@@ -2730,6 +2734,7 @@ impl Window {
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
+            inert: false,
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
@@ -4969,6 +4974,7 @@ impl Window {
                     absolute_offset,
                     content_mask,
                     prepaint_range,
+                    inert,
                 ) = {
                     let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
                     self.element_id_stack
@@ -4984,6 +4990,7 @@ impl Window {
                         deferred_draw.absolute_offset,
                         deferred_draw.content_mask,
                         deferred_draw.prepaint_range.clone(),
+                        deferred_draw.inert,
                     )
                 };
                 self.next_frame.dispatch_tree.set_active_node(parent_node);
@@ -4998,7 +5005,9 @@ impl Window {
                                         absolute_offset,
                                         |window| {
                                             window.push_deferred_priority(priority);
-                                            element.prepaint(window, cx);
+                                            window.with_inert_if(inert, |window| {
+                                                element.prepaint(window, cx);
+                                            });
                                             window.pop_deferred_priority();
                                         },
                                     );
@@ -5049,13 +5058,14 @@ impl Window {
 
             let paint_start = self.paint_index();
             let content_mask = deferred_draw.content_mask;
+            let inert = deferred_draw.inert;
             if let Some(element) = deferred_draw.element.as_mut() {
                 let (current_view, rem_size) = (deferred_draw.current_view, deferred_draw.rem_size);
                 let ((), input) = record_input(deferred_draw.input.take(), self, |window| {
                     window.with_rendered_view(current_view, |window| {
                         window.with_content_mask(content_mask, |window| {
                             window.with_rem_size(Some(rem_size), |window| {
-                                element.paint(window, cx);
+                                window.with_inert_if(inert, |window| element.paint(window, cx));
                             });
                         })
                     })
@@ -5178,6 +5188,7 @@ impl Window {
                     absolute_offset: deferred_draw.absolute_offset,
                     prepaint_range: deferred_draw.prepaint_range.clone(),
                     paint_range: deferred_draw.paint_range.clone(),
+                    inert: deferred_draw.inert,
                     input: deferred_draw.input.clone(),
                 }),
         );
@@ -5982,6 +5993,7 @@ impl Window {
             absolute_offset,
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
             paint_range: PaintIndex::default()..PaintIndex::default(),
+            inert: self.inert,
             input: None,
         });
     }
@@ -7155,7 +7167,12 @@ impl Window {
     ) -> &mut Hitbox {
         self.invalidator.debug_assert_prepaint();
 
-        let content_mask = self.content_mask();
+        let (content_mask, behavior) = if self.inert {
+            // An empty mask is never hit, so it neither takes the pointer nor blocks it.
+            (ContentMask::default(), HitboxBehavior::Normal)
+        } else {
+            (self.content_mask(), behavior)
+        };
         let hitbox_id = self.next_hitbox_id;
         self.next_hitbox_id = self.next_hitbox_id.next();
         let hitbox = Hitbox {
@@ -7168,6 +7185,27 @@ impl Window {
         };
 
         self.next_frame.hitboxes.push_mut(hitbox)
+    }
+
+    /// Runs `f` with what it draws taking no input: its hitboxes are never hovered and block
+    /// nothing, its mouse listeners and tab stops are dropped, and what it defers stays so.
+    /// The pointer and Tab reach what is under it. Use it for something shown that is not to be
+    /// used, such as a menu fading out after it closed. Call it during prepaint and paint.
+    pub fn with_inert<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_inert_if(true, f)
+    }
+
+    /// Whether what is drawn now takes no input (`Window::with_inert`).
+    pub fn is_inert(&self) -> bool {
+        self.inert
+    }
+
+    fn with_inert_if<R>(&mut self, inert: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        let is_inert = self.inert || inert;
+        let was_inert = mem::replace(&mut self.inert, is_inert);
+        let result = f(self);
+        self.inert = was_inert;
+        result
     }
 
     /// Registers `hitbox` as the platform control `area` of a custom title bar.
@@ -7362,6 +7400,9 @@ impl Window {
         mut listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
         self.invalidator.debug_assert_paint();
+        if self.inert {
+            return;
+        }
 
         self.next_frame.mouse_listeners.push(Some(Box::new(
             move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
@@ -7378,6 +7419,9 @@ impl Window {
         observer: impl Fn(PointerChange, &mut Window, &mut App) + 'static,
     ) {
         self.invalidator.debug_assert_paint();
+        if self.inert {
+            return;
+        }
         Rc::make_mut(&mut self.next_frame.pointer_observers).push(Rc::new(observer));
     }
 
@@ -10144,6 +10188,9 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
 
 #[cfg(test)]
 mod pointer_tests;
+
+#[cfg(test)]
+mod inert_tests;
 
 #[cfg(test)]
 mod tests {

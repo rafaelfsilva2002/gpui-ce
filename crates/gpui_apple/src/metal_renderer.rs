@@ -634,6 +634,26 @@ impl MetalRenderer {
         let full_w = size.width.0 as u64;
         let full_h = size.height.0 as u64;
 
+        // Each target is as large as the window: keep only what this scene draws into, so one
+        // faded element or one path does not hold them for the window's life. A command buffer
+        // still in flight retains the textures it was encoded with.
+        if !requirements.uses_path_target {
+            self.path_intermediate_texture = None;
+            self.path_intermediate_msaa_texture = None;
+        }
+        if !requirements.uses_offscreen_target {
+            self.scene_color_texture = None;
+        }
+        if !requirements.uses_blur_target {
+            self.blur_ping_texture = None;
+            self.blur_pong_texture = None;
+        }
+        if requirements.backdrop_filter_count == 0 || requirements.isolated_target_count == 0 {
+            self.backdrop_snapshot_texture = None;
+        }
+        self.group_textures
+            .truncate(requirements.isolated_target_count);
+
         let make_color_texture = |width: u64, height: u64| {
             let descriptor = metal::TextureDescriptor::new();
             descriptor.set_width(width.max(1));
@@ -2390,6 +2410,101 @@ mod tests {
         assert!(renderer.scene_color_texture.is_some());
         assert!(renderer.blur_ping_texture.is_some());
         assert!(renderer.blur_pong_texture.is_some());
+        assert!(renderer.group_textures.is_empty());
+    }
+
+    #[test]
+    fn intermediate_textures_are_released_once_no_scene_needs_them() {
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(pool);
+        let target_size = size(DevicePixels(8), DevicePixels(8));
+        let bounds = Bounds {
+            origin: gpui::point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: size(ScaledPixels(8.0), ScaledPixels(8.0)),
+        };
+        let content_mask = ContentMask {
+            bounds,
+            ..Default::default()
+        };
+        let quad = Quad {
+            bounds,
+            content_mask: content_mask.clone(),
+            background: solid_background(hsla(0.0, 0.0, 1.0, 1.0)),
+            ..Default::default()
+        };
+        let group = gpui::FilterBoundary {
+            order: 0,
+            bounds,
+            content_mask: content_mask.clone(),
+            corner_radii: Corners::default(),
+            corner_smoothing: 0.0,
+            filters: smallvec::SmallVec::new(),
+            opacity: 0.5,
+            is_start: true,
+        };
+        let mut faded_scene = Scene::default();
+        faded_scene.insert_primitive(group.clone());
+        faded_scene.insert_primitive(group.clone());
+        faded_scene.insert_primitive(quad.clone());
+        faded_scene.insert_primitive(gpui::FilterBoundary {
+            is_start: false,
+            ..group.clone()
+        });
+        faded_scene.insert_primitive(gpui::FilterBoundary {
+            is_start: false,
+            ..group.clone()
+        });
+        faded_scene.insert_primitive(BackdropFilter {
+            bounds,
+            content_mask: content_mask.clone(),
+            filters: smallvec::smallvec![ScaledFilter::Blur(ScaledPixels(1.0))],
+            opacity: 1.0,
+            ..Default::default()
+        });
+        let mut path = Path::new(gpui::point(px(1.0), px(1.0)));
+        path.line_to(gpui::point(px(7.0), px(1.0)));
+        path.line_to(gpui::point(px(4.0), px(7.0)));
+        path.line_to(gpui::point(px(1.0), px(1.0)));
+        path.content_mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(px(0.0), px(0.0)),
+                size: size(px(8.0), px(8.0)),
+            },
+            ..Default::default()
+        };
+        path.color = solid_background(hsla(0.45, 0.9, 0.45, 1.0));
+        faded_scene.insert_primitive(path.scale(1.0));
+        faded_scene.finish();
+
+        renderer.prepare_intermediate_textures(&faded_scene, target_size);
+        assert!(renderer.path_intermediate_texture.is_some());
+        assert!(renderer.scene_color_texture.is_some());
+        assert!(renderer.blur_ping_texture.is_some());
+        assert!(renderer.backdrop_snapshot_texture.is_some());
+        assert_eq!(renderer.group_textures.len(), 2);
+
+        let mut one_group_scene = Scene::default();
+        one_group_scene.insert_primitive(group.clone());
+        one_group_scene.insert_primitive(quad.clone());
+        one_group_scene.insert_primitive(gpui::FilterBoundary {
+            is_start: false,
+            ..group
+        });
+        one_group_scene.finish();
+        renderer.prepare_intermediate_textures(&one_group_scene, target_size);
+        assert!(renderer.path_intermediate_texture.is_none());
+        assert!(renderer.path_intermediate_msaa_texture.is_none());
+        assert!(renderer.scene_color_texture.is_some());
+        assert!(renderer.blur_ping_texture.is_none());
+        assert!(renderer.blur_pong_texture.is_none());
+        assert!(renderer.backdrop_snapshot_texture.is_none());
+        assert_eq!(renderer.group_textures.len(), 1);
+
+        let mut plain_scene = Scene::default();
+        plain_scene.insert_primitive(quad);
+        plain_scene.finish();
+        renderer.prepare_intermediate_textures(&plain_scene, target_size);
+        assert!(renderer.scene_color_texture.is_none());
         assert!(renderer.group_textures.is_empty());
     }
 

@@ -88,6 +88,18 @@ unsafe fn window_state_ivar(object: &Objc2Object) -> &objc2::runtime::Ivar {
 type ObjcId = *mut Objc2Object;
 const NIL: ObjcId = ptr::null_mut();
 
+/// Core Graphics' colour, as `-[CALayer backgroundColor]` takes and gives it (`CGColorRef`):
+/// objc2 checks each argument's encoding in a debug build and panics at an object pointer.
+#[repr(C)]
+struct CGColor {
+    _private: [u8; 0],
+}
+
+unsafe impl objc2::encode::RefEncode for CGColor {
+    const ENCODING_REF: objc2::encode::Encoding =
+        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGColor", &[]));
+}
+
 fn ns_string(value: &str) -> Retained<NSString> {
     NSString::from_str(value)
 }
@@ -4619,7 +4631,7 @@ unsafe extern "C" fn blurred_view_update_layer(this: &Objc2Object, _: Sel) {
 
 unsafe fn remove_layer_background(layer: ObjcId) {
     unsafe {
-        let _: () = msg_send![layer, setBackgroundColor:NIL];
+        let _: () = msg_send![layer, setBackgroundColor: ptr::null::<CGColor>()];
 
         let class_name: ObjcId = msg_send![layer, className];
         if class_name.isEqualToString("CAChameleonLayer").as_bool() {
@@ -4752,6 +4764,25 @@ unsafe extern "C" fn toggle_tab_bar(this: &Objc2Object, _sel: Sel, _id: ObjcId) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layer_loses_its_background_without_a_mistyped_message() {
+        unsafe {
+            let layer: ObjcId = msg_send![class!(CALayer), new];
+            let white: ObjcId = msg_send![
+                AnyClass::get(c"NSColor").unwrap(),
+                colorWithSRGBRed: 1f64, green: 1f64, blue: 1f64, alpha: 1f64
+            ];
+            let white: *const CGColor = msg_send![white, CGColor];
+            let _: () = msg_send![layer, setBackgroundColor: white];
+
+            remove_layer_background(layer);
+
+            let background: *const CGColor = msg_send![layer, backgroundColor];
+            assert!(background.is_null());
+            let _: () = msg_send![layer, release];
+        }
+    }
 
     #[test]
     fn display_id_for_screen_returns_none_for_null_screen() {
