@@ -2802,6 +2802,18 @@ pub trait PlatformAtlas {
     /// Removes the tile for `key`, freeing its space in the atlas.
     fn remove(&self, key: &AtlasKey);
 
+    /// Puts `bytes`, pixels of `size`, in the tile for `key`, inserting one if there is none, and
+    /// returns that tile.
+    ///
+    /// Atlases that can update a tile in place do so when its size is unchanged, keeping its
+    /// space and texture; the default removes the tile and inserts a new one. Returns an error if
+    /// the pixels fail validation or the atlas is full.
+    fn replace(&self, key: AtlasKey, size: Size<DevicePixels>, bytes: &[u8]) -> Result<AtlasTile> {
+        self.remove(&key);
+        self.get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(bytes)))))?
+            .context("the atlas inserted no tile for the pixels given")
+    }
+
     /// Returns `true` if the atlas has a tile for `key`. Atlases that don't track this return `false`.
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
@@ -2819,6 +2831,12 @@ pub trait AtlasBackend {
     ) -> Result<AtlasTile>;
 
     fn remove(&mut self, tile: AtlasTile);
+
+    /// Uploads `bytes` over the pixels of `tile`, whose size they have. Returns `false` when the
+    /// backend can't update a tile in place, which is the default.
+    fn update(&mut self, _tile: AtlasTile, _bytes: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 #[doc(hidden)]
@@ -2877,6 +2895,25 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
         if let Some(tile) = self.tiles_by_key.remove(key) {
             self.backend.remove(tile);
         }
+    }
+
+    /// Puts `bytes` in the tile for `key`: in place when the tile has `size` already and the
+    /// backend can update it, else in a new tile that takes the place of the old one.
+    pub fn replace(
+        &mut self,
+        key: AtlasKey,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> Result<AtlasTile> {
+        if let Some(&tile) = self.tiles_by_key.get(&key)
+            && tile.bounds.size == size
+            && self.backend.update(tile, bytes)?
+        {
+            return Ok(tile);
+        }
+        self.remove(&key);
+        self.get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(bytes)))))?
+            .context("the atlas inserted no tile for the pixels given")
     }
 }
 
@@ -5203,6 +5240,8 @@ mod atlas_tests {
         insert_calls: u32,
         fail_next_insert: bool,
         removed_tiles: Vec<AtlasTile>,
+        can_update: bool,
+        updated_tiles: Vec<AtlasTile>,
     }
 
     impl AtlasBackend for RecordingAtlasBackend {
@@ -5229,6 +5268,13 @@ mod atlas_tests {
 
         fn remove(&mut self, tile: AtlasTile) {
             self.removed_tiles.push(tile);
+        }
+
+        fn update(&mut self, tile: AtlasTile, _bytes: &[u8]) -> Result<bool> {
+            if self.can_update {
+                self.updated_tiles.push(tile);
+            }
+            Ok(self.can_update)
         }
     }
 
@@ -5277,6 +5323,41 @@ mod atlas_tests {
         );
         assert!(state.contains(&key));
         assert_eq!(state.backend.insert_calls, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn replace_updates_a_tile_of_the_same_size_in_place() -> Result<()> {
+        let mut state = AtlasState::new(RecordingAtlasBackend {
+            can_update: true,
+            ..Default::default()
+        });
+        let key = image_key(1);
+        let pixel = [0, 0, 0, 255];
+        let inserted = state.replace(key.clone(), TILE_SIZE, &pixel)?;
+        assert_eq!(state.replace(key.clone(), TILE_SIZE, &pixel)?, inserted);
+        assert_eq!(state.backend.updated_tiles, vec![inserted]);
+        assert_eq!(state.backend.insert_calls, 1);
+        assert!(state.backend.removed_tiles.is_empty());
+
+        let wider = crate::size(DevicePixels(2), DevicePixels(1));
+        let resized = state.replace(key.clone(), wider, &[0; 8])?;
+        assert_eq!(state.backend.removed_tiles, vec![inserted]);
+        assert_eq!(resized.bounds.size, wider);
+        assert_eq!(state.backend.insert_calls, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn replace_inserts_a_new_tile_when_the_backend_cannot_update() -> Result<()> {
+        let mut state = AtlasState::new(RecordingAtlasBackend::default());
+        let key = image_key(1);
+        let pixel = [0, 0, 0, 255];
+        let first = state.replace(key.clone(), TILE_SIZE, &pixel)?;
+        let second = state.replace(key.clone(), TILE_SIZE, &pixel)?;
+        assert_ne!(second, first);
+        assert_eq!(state.backend.removed_tiles, vec![first]);
+        assert!(state.contains(&key));
         Ok(())
     }
 

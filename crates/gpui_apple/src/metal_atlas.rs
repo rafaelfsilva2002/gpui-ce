@@ -81,6 +81,22 @@ impl PlatformAtlas for MetalAtlas {
         Ok(lock.glyph_cache.insert(params, &glyph, tile))
     }
 
+    fn replace(&self, key: AtlasKey, size: Size<DevicePixels>, bytes: &[u8]) -> Result<AtlasTile> {
+        key.texture_kind().validate_upload(size, bytes)?;
+        {
+            let lock = self.0.lock();
+            if let Some(&tile) = lock.tiles_by_key.get(&key)
+                && tile.bounds.size == size
+                && let Some(texture) = lock.try_texture(tile.texture_id)
+            {
+                texture.upload(tile.bounds, bytes);
+                return Ok(tile);
+            }
+        }
+        self.remove(&key);
+        self.0.lock().insert_tile(key, size, bytes)
+    }
+
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
         lock.glyph_cache.remove(key);
@@ -415,6 +431,88 @@ mod tests {
         atlas.remove(&big_key_a);
         let tile_b = insert_tile(&atlas, &big_key_b, big);
         assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
+    }
+
+    const FULL_HD: Size<DevicePixels> = Size {
+        width: DevicePixels(1920),
+        height: DevicePixels(1080),
+    };
+
+    fn solid_frame(size: Size<DevicePixels>, bgra: [u8; 4]) -> Vec<u8> {
+        bgra.repeat((size.width.0 * size.height.0) as usize)
+    }
+
+    fn read_first_pixel(atlas: &MetalAtlas, tile: AtlasTile) -> [u8; 4] {
+        let texture = atlas
+            .metal_texture(tile.texture_id)
+            .expect("the tile's texture must exist");
+        let mut pixel = [0u8; 4];
+        let region = metal::MTLRegion::new_2d(
+            tile.bounds.origin.x.0 as u64,
+            tile.bounds.origin.y.0 as u64,
+            1,
+            1,
+        );
+        texture.get_bytes(pixel.as_mut_ptr().cast(), 4, region, 0);
+        pixel
+    }
+
+    #[test]
+    fn replace_uploads_a_frame_of_the_same_size_over_its_tile() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let key = make_image_key(1, 0);
+        let (blue, red) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        let first = atlas
+            .replace(key.clone(), FULL_HD, &solid_frame(FULL_HD, blue))
+            .unwrap();
+        assert_eq!(read_first_pixel(&atlas, first), blue);
+        // Held, so that a texture made in its place could not take its address.
+        let texture = atlas.metal_texture(first.texture_id).unwrap();
+
+        let second = atlas
+            .replace(key.clone(), FULL_HD, &solid_frame(FULL_HD, red))
+            .unwrap();
+        assert_eq!(second, first);
+        let replaced = atlas.metal_texture(second.texture_id).unwrap();
+        let (replaced, texture): (&metal::TextureRef, &metal::TextureRef) = (&replaced, &texture);
+        assert!(std::ptr::eq(replaced, texture));
+        assert_eq!(read_first_pixel(&atlas, second), red);
+    }
+
+    #[test]
+    fn replace_with_another_size_moves_the_frame_to_a_new_tile() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let key = make_image_key(1, 0);
+        atlas
+            .replace(key.clone(), FULL_HD, &solid_frame(FULL_HD, [0; 4]))
+            .unwrap();
+        let smaller = Size {
+            width: DevicePixels(1280),
+            height: DevicePixels(720),
+        };
+        let second = atlas
+            .replace(key.clone(), smaller, &solid_frame(smaller, [9, 9, 9, 255]))
+            .unwrap();
+        assert_eq!(second.bounds.size, smaller);
+        assert_eq!(read_first_pixel(&atlas, second), [9, 9, 9, 255]);
+        atlas.remove(&key);
+        assert!(atlas.metal_texture(second.texture_id).is_none());
+    }
+
+    #[test]
+    fn replace_refuses_pixels_that_are_not_of_the_size_given() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let key = make_image_key(1, 0);
+        atlas
+            .replace(key.clone(), FULL_HD, &solid_frame(FULL_HD, [0; 4]))
+            .unwrap();
+        assert!(atlas.replace(key, FULL_HD, &[0; 16]).is_err());
     }
 
     #[test]

@@ -125,6 +125,16 @@ impl PlatformAtlas for DirectXAtlas {
         Ok(state.glyph_cache.insert(params, &glyph, tile))
     }
 
+    fn replace(
+        &self,
+        key: AtlasKey,
+        size: Size<DevicePixels>,
+        bytes: &[u8],
+    ) -> anyhow::Result<AtlasTile> {
+        key.texture_kind().validate_upload(size, bytes)?;
+        self.0.lock().atlas.replace(key, size, bytes)
+    }
+
     fn remove(&self, key: &AtlasKey) {
         let mut state = self.0.lock();
         state.glyph_cache.remove(key);
@@ -147,6 +157,16 @@ impl AtlasBackend for DirectXAtlasTextures {
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
         texture.upload(&self.device_context, tile.bounds, bytes);
         Ok(tile)
+    }
+
+    // `UpdateSubresource` on the immediate context is ordered after the draws already
+    // submitted, which keep reading the pixels they were given.
+    fn update(&mut self, tile: AtlasTile, bytes: &[u8]) -> anyhow::Result<bool> {
+        let Some(texture) = self.texture(tile.texture_id) else {
+            return Ok(false);
+        };
+        texture.upload(&self.device_context, tile.bounds, bytes);
+        Ok(true)
     }
 
     fn remove(&mut self, tile: AtlasTile) {
@@ -329,8 +349,7 @@ impl DirectXAtlasTexture {
         // `UpdateSubresource` reads `row_pitch * height` bytes from `bytes` based on the
         // `D3D11_BOX` below. If the caller hands us a slice shorter than that, the driver would
         // over-read past the end of the source buffer (potentially by multiple megabytes), so bail
-        // out instead. This is a first-insert path rather than a per-frame one, so the check is
-        // effectively free.
+        // out instead. The check is effectively free next to the upload.
         let row_bytes = bounds.size.width.to_bytes(self.bytes_per_pixel as u8) as usize;
         let expected = row_bytes * bounds.size.height.0.max(0) as usize;
         if bytes.len() < expected {
@@ -460,5 +479,25 @@ mod tests {
 
         let tile_b = insert_tile(&atlas, big_key_b, big);
         assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
+    }
+
+    #[test]
+    fn replace_uploads_a_frame_of_the_same_size_over_its_tile() {
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+        let full_hd = Size {
+            width: DevicePixels(1920),
+            height: DevicePixels(1080),
+        };
+        let frame = vec![0u8; 1920 * 1080 * 4];
+        let key = make_image_key(1);
+        let first = atlas.replace(key.clone(), full_hd, &frame).unwrap();
+        let view = atlas.get_texture_view(first.texture_id).unwrap();
+
+        let second = atlas.replace(key.clone(), full_hd, &frame).unwrap();
+        assert_eq!(second, first);
+        assert_eq!(atlas.get_texture_view(second.texture_id).unwrap(), view);
+        assert!(atlas.replace(key, full_hd, &[0; 16]).is_err());
     }
 }

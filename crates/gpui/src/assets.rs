@@ -9,7 +9,7 @@ use std::{
     fmt,
     hash::Hash,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicUsize, Ordering::SeqCst},
     },
 };
@@ -263,6 +263,70 @@ impl AssetRegistry {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ImageId(pub usize);
 
+fn next_image_id() -> ImageId {
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    ImageId(NEXT_ID.fetch_add(1, SeqCst))
+}
+
+/// A source of [`RenderImage`]s that each take the place of the one before, such as the frames
+/// of a video.
+///
+/// A window draws the images of one stream into the same atlas tiles, uploading each new image
+/// over an older one, where an image of its own would get a new tile, or a new texture when it
+/// is larger than the atlas, every frame. Make each image with [`RenderImage::new_in_stream`].
+/// The window lets go of the stream's tiles once no image of it is alive any more. Cheap to
+/// clone: every clone is the same stream.
+#[derive(Clone)]
+pub struct ImageStream(Arc<ImageStreamState>);
+
+struct ImageStreamState {
+    id: ImageId,
+    life: parking_lot::Mutex<Weak<StreamLife>>,
+}
+
+/// Shared by the living images of a stream: the window holds it weakly, to know when the last
+/// of them is gone.
+#[derive(Debug)]
+pub(crate) struct StreamLife {
+    pub(crate) stream: ImageId,
+}
+
+impl ImageStream {
+    /// Creates a stream with an ID no [`RenderImage`] will ever have.
+    pub fn new() -> Self {
+        Self(Arc::new(ImageStreamState {
+            id: next_image_id(),
+            life: parking_lot::Mutex::new(Weak::new()),
+        }))
+    }
+
+    /// The ID of the stream, distinct from the ID of every image.
+    pub fn id(&self) -> ImageId {
+        self.0.id
+    }
+
+    fn life(&self) -> Arc<StreamLife> {
+        let mut life = self.0.life.lock();
+        life.upgrade().unwrap_or_else(|| {
+            let born = Arc::new(StreamLife { stream: self.0.id });
+            *life = Arc::downgrade(&born);
+            born
+        })
+    }
+}
+
+impl Default for ImageStream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for ImageStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ImageStream").field(&self.0.id).finish()
+    }
+}
+
 #[derive(PartialEq, Eq, Hash, Clone)]
 #[expect(missing_docs)]
 pub struct RenderImageParams {
@@ -280,6 +344,7 @@ pub struct RenderImage {
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
     data: SmallVec<[Frame; 1]>,
+    stream: Option<Arc<StreamLife>>,
 }
 
 impl PartialEq for RenderImage {
@@ -309,13 +374,30 @@ impl RenderImage {
     /// assert_eq!(image.as_bytes(0).map(|bytes| bytes.len()), Some(2 * 3 * 4));
     /// ```
     pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-
         Self {
-            id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
+            id: next_image_id(),
             scale_factor: 1.0,
             data: data.into(),
+            stream: None,
         }
+    }
+
+    /// Creates an image like [`RenderImage::new`] that takes the place of the images of `stream`
+    /// before it: a window uploads it into the stream's tiles. See [`ImageStream`].
+    pub fn new_in_stream(data: impl Into<SmallVec<[Frame; 1]>>, stream: &ImageStream) -> Self {
+        Self {
+            stream: Some(stream.life()),
+            ..Self::new(data)
+        }
+    }
+
+    /// The ID of the [`ImageStream`] this image is of, if any.
+    pub fn stream_id(&self) -> Option<ImageId> {
+        self.stream.as_ref().map(|life| life.stream)
+    }
+
+    pub(crate) fn stream_life(&self) -> Option<&Arc<StreamLife>> {
+        self.stream.as_ref()
     }
 
     /// Returns the pixels of frame `frame_index` as BGRA bytes, four per pixel, with rows packed and

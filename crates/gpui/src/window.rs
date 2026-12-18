@@ -4,7 +4,7 @@ use crate::{
     BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
     EntityId, EventEmitter, ExternalContent, FileDropEvent, Filter, FilterBoundary, FontId, Global,
-    GlobalElementId, GlyphId, GlyphRenderMode, GpuSpecs, InputHandler, InputPreference,
+    GlobalElementId, GlyphId, GlyphRenderMode, GpuSpecs, ImageId, InputHandler, InputPreference,
     IntoElement, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent,
     LayoutId, Lerp, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, Motion,
     MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintSurface, Path, Pixels,
@@ -75,6 +75,7 @@ use crate::profiler;
 
 pub(crate) mod a11y;
 mod focus_reads;
+mod image_streams;
 mod prompts;
 
 use focus_reads::Containment;
@@ -1705,6 +1706,7 @@ pub struct Window {
     is_resizable: bool,
     is_minimizable: bool,
     sprite_atlas: Arc<dyn PlatformAtlas>,
+    image_streams: FxHashMap<ImageId, image_streams::StreamTiles>,
     text_system: Arc<WindowTextSystem>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
@@ -2710,6 +2712,7 @@ impl Window {
             is_resizable,
             is_minimizable,
             sprite_atlas,
+            image_streams: FxHashMap::default(),
             text_system,
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
@@ -4492,6 +4495,7 @@ impl Window {
         // This ensures that multiple test Apps have isolated arenas.
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
         self.frame_number += 1;
+        self.release_ended_image_streams();
 
         if self.platform_window.prepare_frame() {
             self.refresh();
@@ -6666,23 +6670,25 @@ impl Window {
             return Ok(());
         }
 
-        let params = RenderImageParams {
-            image_id: data.id,
-            frame_index,
+        let tile = if let Some(life) = data.stream_life() {
+            self.stream_tile(life, &data, frame_index)?
+        } else {
+            let params = RenderImageParams {
+                image_id: data.id,
+                frame_index,
+            };
+            self.sprite_atlas
+                .get_or_insert_with(params.into(), &mut || {
+                    Ok(Some((
+                        data.size(frame_index),
+                        Cow::Borrowed(
+                            data.as_bytes(frame_index)
+                                .expect("It's the caller's job to pass a valid frame index"),
+                        ),
+                    )))
+                })?
+                .expect("Callback above only returns Some")
         };
-
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(params.into(), &mut || {
-                Ok(Some((
-                    data.size(frame_index),
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
-            })?
-            .expect("Callback above only returns Some");
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
@@ -6767,8 +6773,16 @@ impl Window {
     /// Removes every frame of `data` from the renderer's texture atlas, freeing its GPU memory.
     ///
     /// Call it when an image is no longer needed. The image is uploaded again the next time it is
-    /// painted. The `Result` is always `Ok`, and it exists so the method can be extended later.
+    /// painted. An image of an [`crate::ImageStream`] leaves its tiles to the stream's next image,
+    /// and the stream's tiles are freed once no image of it is alive. The `Result` is always
+    /// `Ok`, and it exists so the method can be extended later.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+        if data.stream_id().is_some() {
+            self.forget_stream_image(&data);
+            drop(data);
+            self.release_ended_image_streams();
+            return Ok(());
+        }
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {
                 image_id: data.id,
@@ -6787,6 +6801,9 @@ impl Window {
     /// return `false`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn has_image_atlas_entry(&self, data: &RenderImage) -> bool {
+        if let Some(stream) = data.stream_id() {
+            return self.has_stream_image(stream, data);
+        }
         data.frame_count() > 0
             && (0..data.frame_count()).all(|frame_index| {
                 self.sprite_atlas.contains(
@@ -10191,6 +10208,9 @@ mod pointer_tests;
 
 #[cfg(test)]
 mod inert_tests;
+
+#[cfg(test)]
+mod image_stream_tests;
 
 #[cfg(test)]
 mod tests {
