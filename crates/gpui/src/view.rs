@@ -1,11 +1,11 @@
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, ContentMask, Context, Dependencies, Element,
-    ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    Modifiers, PaintIndex, Pixels, Point, PrepaintStateIndex, Render, RenderOnce,
+    ElementId, Entity, EntityId, FocusId, GlobalElementId, InspectorElementId, IntoElement,
+    LayoutId, Modifiers, PaintIndex, Pixels, Point, PrepaintStateIndex, Render, RenderOnce,
     ResolvedDirection, Style, StyleRefinement, TextStyle, UnicodeBidi, WeakEntity,
     scene::ReplaySummary,
     taffy::LayoutIsland,
-    window::{InputReads, a11y::A11yRecording},
+    window::{FocusReads, InputReads, a11y::A11yRecording},
 };
 use crate::{Empty, Window};
 use anyhow::Result;
@@ -446,31 +446,70 @@ struct OutputKey {
 }
 
 /// The window input a view read while drawing, and what it was then.
+#[derive(Clone)]
 pub(crate) struct InputSnapshot {
     reads: InputReads,
     mouse_position: Point<Pixels>,
     modifiers: Modifiers,
     modality: crate::window::InputModality,
     hover_hidden_by_keyboard: bool,
+    window_hovered: bool,
+    /// The focus questions it asked, and the focused element when it first asked one.
+    focus: Option<(Option<FocusId>, FocusReads)>,
 }
 
 impl InputSnapshot {
-    fn new(reads: InputReads, window: &Window) -> Self {
+    fn new(
+        previous: Option<InputSnapshot>,
+        reads: InputReads,
+        focus_reads: FocusReads,
+        window: &Window,
+    ) -> Self {
+        let (previous_reads, previous_focus) = previous
+            .map_or((InputReads::empty(), None), |input| {
+                (input.reads, input.focus)
+            });
+        let focus = match previous_focus {
+            Some((then, mut asked)) => {
+                asked.extend(&focus_reads);
+                Some((then, asked))
+            }
+            None if focus_reads.is_empty() => None,
+            None => Some((window.focus, focus_reads)),
+        };
         Self {
-            reads,
+            reads: previous_reads | reads,
             mouse_position: window.mouse_position,
             modifiers: window.modifiers,
             modality: window.last_input_modality,
             hover_hidden_by_keyboard: window.hover_hidden_by_keyboard,
+            window_hovered: window.window_hovered_now(),
+            focus,
         }
     }
 
-    fn still_valid(&self, window: &Window) -> bool {
+    pub(crate) fn still_valid(&self, window: &Window, cx: &App) -> bool {
         (!self.reads.contains(InputReads::POINTER) || self.mouse_position == window.mouse_position)
             && (!self.reads.contains(InputReads::MODIFIERS) || self.modifiers == window.modifiers)
             && (!self.reads.contains(InputReads::MODALITY)
                 || (self.modality == window.last_input_modality
                     && self.hover_hidden_by_keyboard == window.hover_hidden_by_keyboard))
+            && (!self.reads.contains(InputReads::WINDOW_HOVER)
+                || self.window_hovered == window.window_hovered_now())
+            && self
+                .focus
+                .as_ref()
+                .is_none_or(|(then, asked)| asked.still_valid(*then, window, cx))
+    }
+
+    /// Counts what it read as read again by the view drawing now, as when it is reused.
+    fn replay(&self, window: &Window) {
+        window
+            .input_reads
+            .set(window.input_reads.get() | self.reads);
+        if let Some((_, asked)) = &self.focus {
+            window.note_focus_read(|reads| reads.extend(asked));
+        }
     }
 }
 
@@ -545,7 +584,7 @@ impl ViewState {
             && self
                 .input
                 .as_ref()
-                .is_none_or(|input| input.still_valid(window))
+                .is_none_or(|input| input.still_valid(window, cx))
             && !window.is_inspector_picking(cx)
             && self
                 .output
@@ -610,6 +649,9 @@ impl<V: View> Element for ViewElement<V> {
                     };
                     let element = if state.reusable(entity_id, &layout, window, cx) {
                         cx.replay_dependencies(&state.dependencies);
+                        if let Some(input) = &state.input {
+                            input.replay(window);
+                        }
                         window.keep_element_states(&state.render_states);
                         None
                     } else {
@@ -825,25 +867,42 @@ impl<V: View> ViewElement<V> {
     }
 }
 
-/// Runs `f`, returning what it read and noting whether it read the pointer or modifiers.
+/// Runs `f`, returning what it read and noting the window input and focus it read.
 fn record<R>(
     state: &mut ViewState,
     window: &mut Window,
     cx: &mut App,
     f: impl FnOnce(&mut Window, &mut App) -> R,
 ) -> (R, Dependencies) {
+    let (result, input) = record_input(state.input.take(), window, |window| {
+        cx.record_dependencies(|cx| f(window, cx))
+    });
+    state.input = input;
+    result
+}
+
+/// Runs `f`, returning the window input and focus it read added to `previous`. What it read is
+/// also counted as read by whatever is recording around it.
+pub(crate) fn record_input<R>(
+    previous: Option<InputSnapshot>,
+    window: &mut Window,
+    f: impl FnOnce(&mut Window) -> R,
+) -> (R, Option<InputSnapshot>) {
     let outer_reads = window.input_reads.replace(InputReads::empty());
-    let result = cx.record_dependencies(|cx| f(window, cx));
+    let outer_focus_reads = window.focus_reads.replace(Some(FocusReads::default()));
+    let result = f(window);
     let reads = window.input_reads.get();
     window.input_reads.set(outer_reads | reads);
-    if !reads.is_empty() {
-        let previous = state
-            .input
-            .take()
-            .map_or(InputReads::empty(), |input| input.reads);
-        state.input = Some(InputSnapshot::new(previous | reads, window));
+    let focus_reads = window
+        .focus_reads
+        .replace(outer_focus_reads)
+        .unwrap_or_default();
+    window.note_focus_read(|outer| outer.extend(&focus_reads));
+    if reads.is_empty() && focus_reads.is_empty() {
+        return (result, previous);
     }
-    result
+    let input = InputSnapshot::new(previous, reads, focus_reads, window);
+    (result, Some(input))
 }
 
 /// A view that renders nothing.

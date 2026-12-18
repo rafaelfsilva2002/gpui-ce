@@ -79,6 +79,10 @@ path = "tests/hover_after_key.rs"
 name = "wheel_lines"
 path = "tests/wheel_lines.rs"
 
+[[test]]
+name = "view_reuse"
+path = "tests/view_reuse.rs"
+
 [dependencies.derive_setters]
 version = "0.1.9"
 

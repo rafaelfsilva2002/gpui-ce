@@ -27,6 +27,7 @@ use crate::{
         round_half_toward_zero, round_half_toward_zero_f64, round_stroke_to_device_pixel,
         round_to_device_pixel,
     },
+    view::record_input,
     white,
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -73,7 +74,11 @@ use crate::Inspector;
 use crate::profiler;
 
 pub(crate) mod a11y;
+mod focus_reads;
 mod prompts;
+
+use focus_reads::Containment;
+pub(crate) use focus_reads::FocusReads;
 
 use a11y::A11y;
 pub use a11y::A11ySubtreeBuilder;
@@ -550,20 +555,27 @@ pub(crate) struct FocusRef {
 impl FocusId {
     /// Returns whether this id is the window's focused element.
     pub fn is_focused(&self, window: &Window) -> bool {
+        window.note_focus_read(|reads| reads.note_asked(*self));
         window.focus == Some(*self)
     }
 
     /// Returns whether the focused element is this element or one of its descendants.
     pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
+        let answer = window
+            .live_focus(cx)
+            .is_some_and(|focused| self.contains(focused, window));
         window
-            .focused(cx)
-            .is_some_and(|focused| self.contains(focused.id, window))
+            .note_focus_read(|reads| reads.note_containment(*self, Containment::Contains, answer));
+        answer
     }
 
     /// Returns whether the focused element is this element's ancestor or the element itself.
     pub fn within_focused(&self, window: &Window, cx: &App) -> bool {
-        let focused = window.focused(cx);
-        focused.is_some_and(|focused| focused.id.contains(*self, window))
+        let answer = window
+            .live_focus(cx)
+            .is_some_and(|focused| focused.contains(*self, window));
+        window.note_focus_read(|reads| reads.note_containment(*self, Containment::Within, answer));
+        answer
     }
 
     /// Returns whether `other` is this element or a descendant of it, using the last rendered frame.
@@ -1060,10 +1072,9 @@ impl HitboxId {
         if window.captured_hitbox == Some(self) {
             return true;
         }
-        if window.is_hover_hidden_by_keyboard() {
-            return false;
-        }
-        self.hit_test(window)
+        // Hit-tested first, so that only a hitbox under the pointer counts as reading whether
+        // the keyboard hid hover: the others are not hovered either way.
+        self.hit_test(window) && !window.is_hover_hidden_by_keyboard()
     }
 
     /// Checks if the hitbox with this ID is currently hovered, regardless of the last
@@ -1304,6 +1315,9 @@ pub(crate) struct DeferredDraw {
     absolute_offset: Point<Pixels>,
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
+    /// The window input and focus its element read while drawing. Its view can be kept as drawn
+    /// while what it read stays the same, though the element draws outside that view's drawing.
+    input: Option<crate::view::InputSnapshot>,
 }
 
 pub(crate) struct Frame {
@@ -1620,6 +1634,8 @@ bitflags::bitflags! {
         const POINTER = 1;
         const MODIFIERS = 1 << 1;
         const MODALITY = 1 << 2;
+        /// Whether the pointer is over the window ([`Window::is_window_hovered`]).
+        const WINDOW_HOVER = 1 << 3;
     }
 }
 
@@ -1735,6 +1751,8 @@ pub struct Window {
     capslock: Capslock,
     /// The input read since the drawing view last reset it. See [`InputReads`].
     pub(crate) input_reads: Cell<InputReads>,
+    /// The focus questions the drawing view asked, or `None` while no view records.
+    pub(crate) focus_reads: RefCell<Option<FocusReads>>,
     deferred_priority_stack: Vec<usize>,
     /// Counts draws, so retained output knows which frame its ranges index into.
     pub(crate) frame_number: u64,
@@ -2589,7 +2607,7 @@ impl Window {
                     .update(&mut cx, |_, window, _| {
                         window.hovered.set(active);
                         window.pointer_inside_window = active;
-                        window.refresh();
+                        window.redraw_changed_views();
                     })
                     .log_err();
             }
@@ -2741,6 +2759,7 @@ impl Window {
             last_input_modality: InputModality::Mouse,
             hover_hidden_by_keyboard: false,
             input_reads: Cell::default(),
+            focus_reads: RefCell::new(None),
             deferred_priority_stack: Vec::new(),
             frame_number: 0,
             touch_gestures: TouchGestureRecognizer::new(
@@ -3107,8 +3126,31 @@ impl Window {
     ///
     /// Returns `None` if the focused element's handles have all been dropped.
     pub fn focused(&self, cx: &App) -> Option<FocusHandle> {
+        self.note_focus_read(FocusReads::note_whole);
         self.focus
             .and_then(|id| FocusHandle::for_id(id, &cx.focus_handles))
+    }
+
+    /// The focused element's id while a handle to it lives, as [`Window::focused`] sees it,
+    /// without counting as a read of it.
+    pub(crate) fn live_focus(&self, cx: &App) -> Option<FocusId> {
+        self.focus
+            .filter(|id| FocusHandle::for_id(*id, &cx.focus_handles).is_some())
+    }
+
+    /// Records a focus question of the view drawing now, if one records.
+    pub(crate) fn note_focus_read(&self, note: impl FnOnce(&mut FocusReads)) {
+        if let Some(reads) = self.focus_reads.borrow_mut().as_mut() {
+            note(reads);
+        }
+    }
+
+    /// Asks for a frame that draws again only the views whose reads changed, unlike
+    /// [`Window::refresh`], which draws every view again.
+    fn redraw_changed_views(&mut self) {
+        if self.invalidator.not_drawing() {
+            self.invalidator.set_dirty(true);
+        }
     }
 
     /// While focus-lost listeners are being dispatched, returns the closest ancestor of the
@@ -3155,7 +3197,7 @@ impl Window {
         self.focus_generation = self.focus_generation.wrapping_add(1);
         self.clear_pending_keystrokes(cx);
 
-        self.refresh();
+        self.redraw_changed_views();
     }
 
     /// Removes focus from every element in the window.
@@ -3173,7 +3215,7 @@ impl Window {
             self.focus_generation = self.focus_generation.wrapping_add(1);
         }
         self.focus = None;
-        self.refresh();
+        self.redraw_changed_views();
     }
 
     /// Removes focus from the window and stops any element in it from receiving focus.
@@ -3879,6 +3921,12 @@ impl Window {
     ///
     /// On macOS this is the same as [`Window::is_window_active`].
     pub fn is_window_hovered(&self) -> bool {
+        self.note_input_read(InputReads::WINDOW_HOVER);
+        self.window_hovered_now()
+    }
+
+    /// [`Window::is_window_hovered`], without counting as a read of it.
+    pub(crate) fn window_hovered_now(&self) -> bool {
         if cfg!(any(
             target_os = "windows",
             target_os = "linux",
@@ -4399,7 +4447,7 @@ impl Window {
         cx.platform.hide_cursor_until_mouse_moves();
         if !self.hover_hidden_by_keyboard {
             self.hover_hidden_by_keyboard = true;
-            self.refresh();
+            self.redraw_changed_views();
         }
     }
 
@@ -4444,6 +4492,7 @@ impl Window {
             self.refresh();
         }
         self.invalidate_entities();
+        self.invalidate_views_of_changed_deferred_draws(cx);
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
@@ -4941,18 +4990,25 @@ impl Window {
 
                 let prepaint_start = self.prepaint_index();
                 if let Some(mut element) = element {
-                    self.with_rendered_view(current_view, |window| {
-                        window.with_content_mask(content_mask, |window| {
-                            window.with_rem_size(Some(rem_size), |window| {
-                                window.with_absolute_element_offset(absolute_offset, |window| {
-                                    window.push_deferred_priority(priority);
-                                    element.prepaint(window, cx);
-                                    window.pop_deferred_priority();
+                    let ((), input) = record_input(None, self, |window| {
+                        window.with_rendered_view(current_view, |window| {
+                            window.with_content_mask(content_mask, |window| {
+                                window.with_rem_size(Some(rem_size), |window| {
+                                    window.with_absolute_element_offset(
+                                        absolute_offset,
+                                        |window| {
+                                            window.push_deferred_priority(priority);
+                                            element.prepaint(window, cx);
+                                            window.pop_deferred_priority();
+                                        },
+                                    );
                                 });
                             });
-                        });
+                        })
                     });
-                    self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
+                    let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
+                    deferred_draw.element = Some(element);
+                    deferred_draw.input = input;
                 } else {
                     self.reuse_prepaint(prepaint_range);
                 }
@@ -4994,13 +5050,17 @@ impl Window {
             let paint_start = self.paint_index();
             let content_mask = deferred_draw.content_mask;
             if let Some(element) = deferred_draw.element.as_mut() {
-                self.with_rendered_view(deferred_draw.current_view, |window| {
-                    window.with_content_mask(content_mask, |window| {
-                        window.with_rem_size(Some(deferred_draw.rem_size), |window| {
-                            element.paint(window, cx);
-                        });
+                let (current_view, rem_size) = (deferred_draw.current_view, deferred_draw.rem_size);
+                let ((), input) = record_input(deferred_draw.input.take(), self, |window| {
+                    window.with_rendered_view(current_view, |window| {
+                        window.with_content_mask(content_mask, |window| {
+                            window.with_rem_size(Some(rem_size), |window| {
+                                element.paint(window, cx);
+                            });
+                        })
                     })
-                })
+                });
+                deferred_draw.input = input;
             } else {
                 self.reuse_paint(deferred_draw.paint_range.clone(), &mut None);
             }
@@ -5009,6 +5069,26 @@ impl Window {
         }
         self.next_frame.deferred_draws = deferred_draws;
         self.element_id_stack.clear();
+    }
+
+    /// Draws again the views whose deferred elements read window input or focus that has changed
+    /// since: those elements draw after their view, so the view's own record misses their reads.
+    fn invalidate_views_of_changed_deferred_draws(&mut self, cx: &App) {
+        let changed = self
+            .rendered_frame
+            .deferred_draws
+            .iter()
+            .filter(|deferred_draw| {
+                deferred_draw
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| !input.still_valid(self, cx))
+            })
+            .map(|deferred_draw| deferred_draw.current_view)
+            .collect::<SmallVec<[EntityId; 4]>>();
+        for view in changed {
+            self.mark_view_dirty(view);
+        }
     }
 
     fn deferred_draw_traversal_order(&mut self) -> SmallVec<[usize; 8]> {
@@ -5098,6 +5178,7 @@ impl Window {
                     absolute_offset: deferred_draw.absolute_offset,
                     prepaint_range: deferred_draw.prepaint_range.clone(),
                     paint_range: deferred_draw.paint_range.clone(),
+                    input: deferred_draw.input.clone(),
                 }),
         );
     }
@@ -5901,6 +5982,7 @@ impl Window {
             absolute_offset,
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
             paint_range: PaintIndex::default()..PaintIndex::default(),
+            input: None,
         });
     }
 
@@ -7490,7 +7572,7 @@ impl Window {
             _ => self.last_input_modality,
         };
         if self.last_input_modality != old_modality {
-            self.refresh();
+            self.redraw_changed_views();
         }
         // The platforms show a pointer typing hid again as it moves or is pressed.
         if self.hover_hidden_by_keyboard
@@ -7502,7 +7584,7 @@ impl Window {
             )
         {
             self.hover_hidden_by_keyboard = false;
-            self.refresh();
+            self.redraw_changed_views();
         }
 
         // Handlers may set this to false by calling `stop_propagation`.
@@ -8713,6 +8795,7 @@ impl Window {
     ///
     /// Key bindings match against this stack. It is empty when nothing has focus.
     pub fn context_stack(&self) -> Vec<KeyContext> {
+        self.note_focus_read(FocusReads::note_whole);
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
         dispatch_tree
@@ -8726,6 +8809,7 @@ impl Window {
     ///
     /// Use it to populate a command palette. Actions that need input to build are left out.
     pub fn available_actions(&self, cx: &App) -> Vec<Box<dyn Action>> {
+        self.note_focus_read(FocusReads::note_whole);
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let mut actions = self.rendered_frame.dispatch_tree.available_actions(node_id);
         for action_type in cx.global_action_listeners.keys() {

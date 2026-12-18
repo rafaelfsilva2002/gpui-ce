@@ -322,6 +322,17 @@ impl TestWindow {
         self.0.lock().active_status_change_callback = Some(callback);
     }
 
+    /// Tells GPUI the pointer entered (`true`) or left (`false`) the window, as the OS does.
+    pub fn simulate_hover_status_change(&self, hovered: bool) {
+        let mut lock = self.0.lock();
+        let Some(mut callback) = lock.hover_status_change_callback.take() else {
+            return;
+        };
+        drop(lock);
+        callback(hovered);
+        self.0.lock().hover_status_change_callback = Some(callback);
+    }
+
     /// Sets the window's appearance and calls the appearance-changed callback.
     ///
     /// This is what the OS does when the user switches between light and dark mode.

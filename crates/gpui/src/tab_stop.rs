@@ -1,18 +1,24 @@
+use std::cell::OnceCell;
 use std::fmt::Debug;
 
-use ::sum_tree::SumTree;
 use collections::FxHashMap;
-use sum_tree::Bias;
 
 use crate::{FocusHandle, FocusId};
 
 /// Represents a collection of focus handles using the tab-index APIs.
-#[derive(Debug)]
+///
+/// Every paint inserts every tracked handle, while the tab order is read only when Tab moves
+/// focus: inserting is a push, and the order is sorted once, on its first use in a frame.
+#[derive(Debug, Default)]
 pub(crate) struct TabStopMap {
     current_path: TabStopPath,
     pub(crate) insertion_history: Vec<TabStopOperation>,
-    by_id: FxHashMap<FocusId, TabStopNode>,
-    order: SumTree<TabStopNode>,
+    /// One node per inserted handle, in insertion order.
+    nodes: Vec<TabStopNode>,
+    /// The position in `nodes` of each handle's last insertion.
+    by_id: FxHashMap<FocusId, usize>,
+    /// Positions in `nodes`, in tab order; built when first read.
+    order: OnceCell<Vec<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,30 +69,19 @@ impl PartialOrd for TabStopNode {
     }
 }
 
-impl Default for TabStopMap {
-    fn default() -> Self {
-        Self {
-            current_path: TabStopPath::default(),
-            insertion_history: Vec::new(),
-            by_id: FxHashMap::default(),
-            order: SumTree::new(()),
-        }
-    }
-}
-
 impl TabStopMap {
     pub fn insert(&mut self, focus_handle: &FocusHandle) {
         self.insertion_history
             .push(TabStopOperation::Insert(focus_handle.clone()));
         let mut path = self.current_path.clone();
         path.0.push(focus_handle.tab_index);
-        let order = TabStopNode {
+        self.by_id.insert(focus_handle.id, self.nodes.len());
+        self.nodes.push(TabStopNode {
             node_insertion_index: self.insertion_history.len() - 1,
             tab_stop: focus_handle.tab_stop,
             path,
-        };
-        self.by_id.insert(focus_handle.id, order.clone());
-        self.order.insert_or_replace(order, ());
+        });
+        self.order.take();
     }
 
     pub fn begin_group(&mut self, tab_index: isize) {
@@ -100,17 +95,18 @@ impl TabStopMap {
         self.current_path.0.pop();
     }
 
+    /// Empties the map, keeping what it allocated for the next frame.
     pub fn clear(&mut self) {
-        *self = Self::default();
         self.current_path.0.clear();
         self.insertion_history.clear();
+        self.nodes.clear();
         self.by_id.clear();
-        self.order = SumTree::new(());
+        self.order.take();
     }
 
     pub fn next(&self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
         let Some(focused_id) = focused_id else {
-            let first = self.order.first()?;
+            let first = &self.nodes[*self.order().first()?];
             if first.tab_stop {
                 return self.focus_handle_for_order(first);
             } else {
@@ -132,22 +128,19 @@ impl TabStopMap {
         }
     }
 
+    /// The first tab stop after `node` in tab order.
     fn next_inner(&self, node: &TabStopNode) -> Option<&TabStopNode> {
-        let mut cursor = self.order.cursor::<TabStopNode>(());
-        cursor.seek(&node, Bias::Left);
-        cursor.next();
-        while let Some(item) = cursor.item()
-            && !item.tab_stop
-        {
-            cursor.next();
-        }
-
-        cursor.item()
+        let order = self.order();
+        let after = order.partition_point(|&at| self.nodes[at] <= *node);
+        order[after..]
+            .iter()
+            .map(|&at| &self.nodes[at])
+            .find(|item| item.tab_stop)
     }
 
     pub fn prev(&self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
         let Some(focused_id) = focused_id else {
-            let last = self.order.last()?;
+            let last = &self.nodes[*self.order().last()?];
             if last.tab_stop {
                 return self.focus_handle_for_order(last);
             } else {
@@ -169,17 +162,25 @@ impl TabStopMap {
         }
     }
 
+    /// The last tab stop before `node` in tab order.
     fn prev_inner(&self, node: &TabStopNode) -> Option<&TabStopNode> {
-        let mut cursor = self.order.cursor::<TabStopNode>(());
-        cursor.seek(&node, Bias::Left);
-        cursor.prev();
-        while let Some(item) = cursor.item()
-            && !item.tab_stop
-        {
-            cursor.prev();
-        }
+        let order = self.order();
+        let before = order.partition_point(|&at| self.nodes[at] < *node);
+        order[..before]
+            .iter()
+            .rev()
+            .map(|&at| &self.nodes[at])
+            .find(|item| item.tab_stop)
+    }
 
-        cursor.item()
+    /// Positions in `nodes`, sorted by path and then insertion, as Tab walks them.
+    fn order(&self) -> &[usize] {
+        self.order.get_or_init(|| {
+            let mut order: Vec<usize> = (0..self.nodes.len()).collect();
+            // Insertion indices are unique, so no two nodes compare equal.
+            order.sort_unstable_by(|&a, &b| self.nodes[a].cmp(&self.nodes[b]));
+            order
+        })
     }
 
     pub fn replay(&mut self, nodes: &[TabStopOperation]) {
@@ -197,7 +198,10 @@ impl TabStopMap {
     }
 
     pub(crate) fn tab_stop_count(&self) -> usize {
-        self.by_id.values().filter(|node| node.tab_stop).count()
+        self.by_id
+            .values()
+            .filter(|&&at| self.nodes[at].tab_stop)
+            .count()
     }
 
     fn focus_handle_for_order(&self, order: &TabStopNode) -> Option<FocusHandle> {
@@ -210,105 +214,8 @@ impl TabStopMap {
     }
 
     fn tab_node_for_focus_id(&self, focused_id: &FocusId) -> Option<&TabStopNode> {
-        let Some(order) = self.by_id.get(focused_id) else {
-            return None;
-        };
-        Some(order)
-    }
-}
-
-mod sum_tree_impl {
-    use sum_tree::SeekTarget;
-
-    use crate::tab_stop::{TabStopNode, TabStopPath};
-
-    #[derive(Clone, Debug)]
-    pub struct TabStopOrderNodeSummary {
-        max_index: usize,
-        max_path: TabStopPath,
-        pub tab_stops: usize,
-    }
-
-    pub type TabStopCount = usize;
-
-    impl sum_tree::ContextLessSummary for TabStopOrderNodeSummary {
-        fn zero() -> Self {
-            TabStopOrderNodeSummary {
-                max_index: 0,
-                max_path: TabStopPath::default(),
-                tab_stops: 0,
-            }
-        }
-
-        fn add_summary(&mut self, summary: &Self) {
-            self.max_index = summary.max_index;
-            self.max_path = summary.max_path.clone();
-            self.tab_stops += summary.tab_stops;
-        }
-    }
-
-    impl sum_tree::KeyedItem for TabStopNode {
-        type Key = Self;
-
-        fn key(&self) -> Self::Key {
-            self.clone()
-        }
-    }
-
-    impl sum_tree::Item for TabStopNode {
-        type Summary = TabStopOrderNodeSummary;
-
-        fn summary(&self, _cx: <Self::Summary as sum_tree::Summary>::Context<'_>) -> Self::Summary {
-            TabStopOrderNodeSummary {
-                max_index: self.node_insertion_index,
-                max_path: self.path.clone(),
-                tab_stops: if self.tab_stop { 1 } else { 0 },
-            }
-        }
-    }
-
-    impl<'a> sum_tree::Dimension<'a, TabStopOrderNodeSummary> for TabStopCount {
-        fn zero(_: <TabStopOrderNodeSummary as sum_tree::Summary>::Context<'_>) -> Self {
-            0
-        }
-
-        fn add_summary(
-            &mut self,
-            summary: &'a TabStopOrderNodeSummary,
-            _: <TabStopOrderNodeSummary as sum_tree::Summary>::Context<'_>,
-        ) {
-            *self += summary.tab_stops;
-        }
-    }
-
-    impl<'a> sum_tree::Dimension<'a, TabStopOrderNodeSummary> for TabStopNode {
-        fn zero(_: <TabStopOrderNodeSummary as sum_tree::Summary>::Context<'_>) -> Self {
-            TabStopNode::default()
-        }
-
-        fn add_summary(
-            &mut self,
-            summary: &'a TabStopOrderNodeSummary,
-            _: <TabStopOrderNodeSummary as sum_tree::Summary>::Context<'_>,
-        ) {
-            self.node_insertion_index = summary.max_index;
-            self.path = summary.max_path.clone();
-        }
-    }
-
-    impl<'a, 'b> SeekTarget<'a, TabStopOrderNodeSummary, TabStopNode> for &'b TabStopNode {
-        fn cmp(
-            &self,
-            cursor_location: &TabStopNode,
-            _: <TabStopOrderNodeSummary as sum_tree::Summary>::Context<'_>,
-        ) -> std::cmp::Ordering {
-            Iterator::cmp(self.path.0.iter(), cursor_location.path.0.iter()).then(
-                <usize as Ord>::cmp(
-                    &self.node_insertion_index,
-                    &cursor_location.node_insertion_index,
-                ),
-            )
-        }
+        let at = self.by_id.get(focused_id)?;
+        Some(&self.nodes[*at])
     }
 }
 
@@ -612,5 +519,53 @@ mod tests {
             .tab_stop(3, 0)
             .tab_stop(4, 1)
             .assert();
+    }
+
+    #[test]
+    fn test_handle_inserted_twice_moves_from_its_last_place() {
+        let focus_map = Arc::new(RwLock::new(FocusMap::default()));
+        let mut map = TabStopMap::default();
+        let first = FocusHandle::new(&focus_map).tab_stop(true).tab_index(0);
+        let second = FocusHandle::new(&focus_map).tab_stop(true).tab_index(1);
+        let third = FocusHandle::new(&focus_map).tab_stop(true).tab_index(2);
+        map.insert(&first);
+        map.insert(&second);
+        map.insert(&third);
+        map.insert(&first);
+
+        // Tab order: first (index 0), first again, second, third; `first` moves from its last
+        // insertion, the second of its two places.
+        assert_eq!(map.next(Some(&first.id)), Some(second.clone()));
+        assert_eq!(map.prev(Some(&first.id)), Some(first.clone()));
+        assert_eq!(map.next(Some(&third.id)), Some(first.clone()));
+        assert_eq!(map.prev(Some(&second.id)), Some(first.clone()));
+        assert_eq!(map.tab_stop_count(), 3);
+    }
+
+    #[test]
+    fn test_focused_non_stop_moves_to_the_stops_around_it() {
+        let focus_map = Arc::new(RwLock::new(FocusMap::default()));
+        let mut map = TabStopMap::default();
+        let before = FocusHandle::new(&focus_map).tab_stop(true).tab_index(0);
+        let anchor = FocusHandle::new(&focus_map).tab_stop(false).tab_index(1);
+        let after = FocusHandle::new(&focus_map).tab_stop(true).tab_index(2);
+        map.begin_group(0);
+        map.insert(&after);
+        map.insert(&anchor);
+        map.end_group();
+        map.insert(&before);
+
+        assert_eq!(map.next(Some(&anchor.id)), Some(after.clone()));
+        assert_eq!(map.prev(Some(&anchor.id)), Some(before.clone()));
+        assert_eq!(map.next(None), Some(before.clone()));
+        assert_eq!(map.prev(None), Some(after.clone()));
+        assert_eq!(map.tab_stop_count(), 2);
+
+        map.clear();
+        assert_eq!(map.next(None), None);
+        assert_eq!(map.prev(None), None);
+        map.insert(&anchor);
+        assert_eq!(map.next(None), None);
+        assert_eq!(map.next(Some(&anchor.id)), None);
     }
 }

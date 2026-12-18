@@ -1921,6 +1921,9 @@ impl Element for List {
 
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
+        // Laying the list out moves its revision; that move is part of what this view drew,
+        // so a frame that redraws only a view beside it can still reuse this one.
+        cx.note_revision(&state.revision);
         ListPrepaintState { hitbox, layout }
     }
 

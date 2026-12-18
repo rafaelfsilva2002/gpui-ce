@@ -1272,6 +1272,13 @@ impl VisualTestContext {
         self.simulate_window_scale_factor_change(self.window, scale_factor)
     }
 
+    /// Simulates the pointer entering (`true`) or leaving (`false`) the window. Runs pending tasks.
+    pub fn simulate_hover_status_change(&mut self, hovered: bool) {
+        self.test_window(self.window)
+            .simulate_hover_status_change(hovered);
+        self.background_executor.run_until_parked();
+    }
+
     /// Returns the bounds of the element with `debug_selector(selector)` in the last painted frame, or `None`.
     ///
     /// Draw the view first, so that the frame contains the element. Use this to click
