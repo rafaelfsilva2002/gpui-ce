@@ -453,6 +453,7 @@ type DisplayHandler = Box<dyn FnMut(DisplayEvent, &mut App) -> bool + 'static>;
 struct DisplayState {
     bounds: Bounds<Pixels>,
     refresh_interval: Option<Duration>,
+    has_variable_refresh_rate: Option<bool>,
 }
 
 impl DisplayState {
@@ -475,6 +476,7 @@ fn read_displays(platform: &dyn Platform) -> HashMap<DisplayId, DisplayState> {
             let state = DisplayState {
                 bounds: display.bounds(),
                 refresh_interval: display.refresh_interval(),
+                has_variable_refresh_rate: display.has_variable_refresh_rate(),
             };
             (display.id(), state)
         })
@@ -2093,6 +2095,12 @@ impl App {
     /// display change notification.
     pub(crate) fn display_refresh_interval(&self, id: DisplayId) -> Option<Duration> {
         self.displays.get(&id)?.refresh_interval
+    }
+
+    /// Whether a connected display changes its refresh rate by itself, as of the platform's
+    /// last display change notification.
+    pub(crate) fn display_has_variable_refresh_rate(&self, id: DisplayId) -> Option<bool> {
+        self.displays.get(&id)?.has_variable_refresh_rate
     }
 
     /// Invokes a handler when a display is connected, disconnected, or its

@@ -800,6 +800,14 @@ pub trait PlatformDisplay: Debug {
     /// [`Window::refresh_interval`](crate::Window::refresh_interval).
     fn refresh_interval(&self) -> Option<Duration>;
 
+    /// Whether the display changes its refresh rate by itself (ProMotion, adaptive sync), and
+    /// so slows down when frames stop coming. GPUI keeps presenting for a moment after fast
+    /// input on such a display, and on one it knows nothing of. `None` when the platform
+    /// doesn't report it.
+    fn has_variable_refresh_rate(&self) -> Option<bool> {
+        None
+    }
+
     /// Returns the usable bounds, excluding the menu bar, Dock and taskbar.
     ///
     /// Defaults to [`PlatformDisplay::bounds`] when a backend doesn't override it.

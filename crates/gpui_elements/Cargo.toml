@@ -63,6 +63,22 @@ path = "tests/window_chrome.rs"
 name = "retained_paragraph"
 path = "tests/retained_paragraph.rs"
 
+[[test]]
+name = "presentation"
+path = "tests/presentation.rs"
+
+[[test]]
+name = "scroll_end"
+path = "tests/scroll_end.rs"
+
+[[test]]
+name = "hover_after_key"
+path = "tests/hover_after_key.rs"
+
+[[test]]
+name = "wheel_lines"
+path = "tests/wheel_lines.rs"
+
 [dependencies.derive_setters]
 version = "0.1.9"
 

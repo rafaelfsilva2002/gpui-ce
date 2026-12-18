@@ -1053,14 +1053,14 @@ impl HitboxId {
     /// Returns whether the mouse is over this hitbox and it isn't covered by a blocking hitbox.
     ///
     /// Always `true` if this hitbox has captured the pointer. Returns `false`
-    /// during keyboard input, so keyboard navigation hides hover styles. See
-    /// [`Hitbox::is_hovered`] for details.
+    /// while typing hides the pointer, so keyboard navigation hides hover styles. See
+    /// [`Hitbox::is_hovered`] and [`Window::is_hover_hidden_by_keyboard`] for details.
     pub fn is_hovered(self, window: &Window) -> bool {
         // If this hitbox has captured the pointer, it's always considered hovered
         if window.captured_hitbox == Some(self) {
             return true;
         }
-        if window.last_input_was_keyboard() {
+        if window.is_hover_hidden_by_keyboard() {
             return false;
         }
         self.hit_test(window)
@@ -1749,12 +1749,14 @@ pub struct Window {
         SubscriberSet<(), Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    redraw_before_present: Rc<Cell<bool>>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     pub(crate) input_rate_tracker: Rc<RefCell<InputRateTracker>>,
     #[cfg(feature = "profiler")]
     pub(crate) window_profiler: profiler::WindowProfiler,
     pub(crate) last_input_modality: InputModality,
+    pub(crate) hover_hidden_by_keyboard: bool,
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
@@ -2130,6 +2132,7 @@ impl Window {
         profiler::journal::record_window_visibility(handle.window_id(), visibility);
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
+        let redraw_before_present = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
         let last_frame_time = Rc::new(Cell::new(None));
@@ -2289,6 +2292,7 @@ impl Window {
             let invalidator = invalidator.clone();
             let active = active.clone();
             let needs_present = needs_present.clone();
+            let redraw_before_present = redraw_before_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
@@ -2333,9 +2337,17 @@ impl Window {
                 let force_render =
                     mem::take(&mut deferred_force_render) || request_frame_options.force_render;
 
-                let thermal_state = handle
-                    .update(&mut cx, |_, _, cx| cx.thermal_state())
+                let frame_conditions = handle
+                    .update(&mut cx, |_, window, cx| {
+                        (
+                            cx.thermal_state(),
+                            window.sustains_presentation_after_input(cx),
+                        )
+                    })
                     .log_err();
+                let thermal_state = frame_conditions.map(|(thermal_state, _)| thermal_state);
+                let sustains_presentation =
+                    frame_conditions.is_none_or(|(_, sustains_presentation)| sustains_presentation);
 
                 // Throttle frame rate based on conditions:
                 // - Thermal pressure (Serious/Critical): cap to ~60fps
@@ -2403,13 +2415,15 @@ impl Window {
 
                 // Keep presenting if input was recently arriving at a high rate (>= 60fps).
                 // Once high-rate input is detected, we sustain presentation for 1 second
-                // to prevent display underclocking during active input.
+                // to prevent display underclocking during active input. A display known to
+                // refresh at a fixed rate never underclocks, so it is spared the re-presents.
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
-                    || input_rate_tracker.borrow_mut().is_high_rate();
+                    || (sustains_presentation && input_rate_tracker.borrow_mut().is_high_rate());
 
                 let should_draw = invalidator.is_dirty() || force_render;
                 if should_draw {
+                    let redraw_before_present = redraw_before_present.get();
                     measure("frame duration", || {
                         handle
                             .update(&mut cx, |_, window, cx| {
@@ -2423,10 +2437,24 @@ impl Window {
                                     window.refresh();
                                 }
                                 let arena_clear_needed = window.draw(cx);
-                                window.present();
+                                if !redraw_before_present {
+                                    window.present();
+                                }
                                 arena_clear_needed.clear(cx);
                             })
                             .log_err();
+                        if redraw_before_present {
+                            // Work the drawing deferred ran as its update ended; a view it
+                            // notified is drawn once more, and only then is the frame shown.
+                            handle
+                                .update(&mut cx, |_, window, cx| {
+                                    if window.invalidator.is_dirty() {
+                                        window.draw(cx).clear(cx);
+                                    }
+                                    window.present();
+                                })
+                                .log_err();
+                        }
                     })
                 } else if needs_present {
                     handle
@@ -2706,10 +2734,12 @@ impl Window {
             visibility_observers: SubscriberSet::new(),
             hovered,
             needs_present,
+            redraw_before_present,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
             last_input_modality: InputModality::Mouse,
+            hover_hidden_by_keyboard: false,
             input_reads: Cell::default(),
             deferred_priority_stack: Vec::new(),
             frame_number: 0,
@@ -3643,6 +3673,23 @@ impl Window {
         cx.display_refresh_interval(self.display_id?)
     }
 
+    /// Draws a frame once more before presenting it when the work its drawing deferred
+    /// ([`Window::defer`], [`crate::Context::defer_in`], [`App::defer`]) notified a view, so
+    /// that the screen never shows the frame that work corrects. At most one extra drawing per
+    /// frame: what the second drawing defers is shown on the next frame, as without this. Off
+    /// by default.
+    pub fn set_redraw_before_present(&mut self, redraw_before_present: bool) {
+        self.redraw_before_present.set(redraw_before_present);
+    }
+
+    /// Whether frames keep being presented for a moment after fast input: on every display
+    /// but one known to refresh at a fixed rate.
+    fn sustains_presentation_after_input(&self, cx: &App) -> bool {
+        self.display_id
+            .and_then(|id| cx.display_has_variable_refresh_rate(id))
+            != Some(false)
+    }
+
     /// Registers a callback invoked when the window moves to another display
     /// or its display's properties change, for example its refresh
     /// interval. [`Self::refresh_interval`] already returns the new value
@@ -4337,6 +4384,23 @@ impl Window {
     pub fn last_input_was_keyboard(&self) -> bool {
         self.note_input_read(InputReads::MODALITY);
         self.last_input_modality == InputModality::Keyboard
+    }
+
+    /// Returns whether hover is hidden because the keyboard hid the pointer: from a key that
+    /// typed or ran an action, as [`App::set_cursor_hide_mode`] says, until the pointer moves
+    /// or is pressed. A key that leaves the pointer on screen leaves hover as it was.
+    pub fn is_hover_hidden_by_keyboard(&self) -> bool {
+        self.note_input_read(InputReads::MODALITY);
+        self.hover_hidden_by_keyboard
+    }
+
+    /// Hides the pointer until it moves, and hover with it.
+    fn hide_cursor_and_hover_until_mouse_moves(&mut self, cx: &mut App) {
+        cx.platform.hide_cursor_until_mouse_moves();
+        if !self.hover_hidden_by_keyboard {
+            self.hover_hidden_by_keyboard = true;
+            self.refresh();
+        }
     }
 
     /// Returns whether the last input event came from a touch screen.
@@ -7428,6 +7492,18 @@ impl Window {
         if self.last_input_modality != old_modality {
             self.refresh();
         }
+        // The platforms show a pointer typing hid again as it moves or is pressed.
+        if self.hover_hidden_by_keyboard
+            && matches!(
+                event,
+                PlatformInput::MouseMove(_)
+                    | PlatformInput::MouseDown(_)
+                    | PlatformInput::FileDrop(_)
+            )
+        {
+            self.hover_hidden_by_keyboard = false;
+            self.refresh();
+        }
 
         // Handlers may set this to false by calling `stop_propagation`.
         cx.propagate_event = true;
@@ -7920,7 +7996,7 @@ impl Window {
                     CursorHideMode::OnTyping | CursorHideMode::OnTypingAndAction
                 )
             {
-                cx.platform.hide_cursor_until_mouse_moves();
+                self.hide_cursor_and_hover_until_mouse_moves(cx);
             }
         }
 
@@ -8360,7 +8436,7 @@ impl Window {
             && cx.cursor_hide_mode == CursorHideMode::OnTypingAndAction
             && self.last_input_was_keyboard()
         {
-            cx.platform.hide_cursor_until_mouse_moves();
+            self.hide_cursor_and_hover_until_mouse_moves(cx);
         }
     }
 

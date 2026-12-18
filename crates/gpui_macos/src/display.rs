@@ -161,6 +161,22 @@ impl PlatformDisplay for MacDisplay {
                 .and_then(|mode| refresh_interval_from_hz(mode.refresh_rate()))
         })
     }
+
+    fn has_variable_refresh_rate(&self) -> Option<bool> {
+        let screen = self.get_nsscreen()?;
+        // macOS 12 and later: a display that refreshes at one rate reports the same shortest
+        // and longest interval; ProMotion and adaptive-sync displays report a range.
+        unsafe {
+            let supports_range: Bool =
+                msg_send![&*screen, respondsToSelector: sel!(maximumRefreshInterval)];
+            if !supports_range.as_bool() {
+                return None;
+            }
+            let shortest: f64 = msg_send![&*screen, minimumRefreshInterval];
+            let longest: f64 = msg_send![&*screen, maximumRefreshInterval];
+            Some(longest > shortest)
+        }
+    }
 }
 
 impl MacDisplay {

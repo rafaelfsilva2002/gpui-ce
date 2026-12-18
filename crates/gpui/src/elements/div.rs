@@ -3532,9 +3532,17 @@ impl Interactivity {
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
+            let is_kept_at_end = tracked_scroll_handle.as_ref().is_some_and(|state| {
+                let Some(anchor) = state.end_anchor else {
+                    return false;
+                };
+                // Never laid out, it stood at its top with nowhere to go: content that fits.
+                let (offset, max_offset) = state.end_anchor_mark.unwrap_or_default();
+                anchor.is_kept_at_end(offset, max_offset, scroll_offset.y, scroll_max.y)
+            });
 
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, px(0.));
-            if scroll_to_bottom {
+            if scroll_to_bottom || is_kept_at_end {
                 scroll_offset.y = -scroll_max.y;
             } else {
                 scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, px(0.));
@@ -3543,6 +3551,7 @@ impl Interactivity {
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
                 scroll_handle_state.max_offset = scroll_max;
                 scroll_handle_state.bounds = bounds;
+                scroll_handle_state.end_anchor_mark = Some((scroll_offset.y, scroll_max.y));
             }
 
             *scroll_offset
@@ -4252,7 +4261,7 @@ impl Interactivity {
                     let pending_mouse_down = pending_mouse_down.clone();
                     let source_hitbox = hitbox.clone();
                     move |window: &Window| {
-                        !window.last_input_was_keyboard()
+                        !window.is_hover_hidden_by_keyboard()
                             && pending_mouse_down.borrow().is_none()
                             && source_hitbox.contains(&window.mouse_position())
                     }
@@ -4776,11 +4785,11 @@ pub struct ElementHoverState {
 
 impl ElementHoverState {
     fn group_is_active(&self, window: &Window) -> bool {
-        self.group && !window.last_input_was_keyboard() && !window.last_input_was_touch()
+        self.group && !window.is_hover_hidden_by_keyboard() && !window.last_input_was_touch()
     }
 
     fn element_is_active(&self, window: &Window) -> bool {
-        self.element && !window.last_input_was_keyboard() && !window.last_input_was_touch()
+        self.element && !window.is_hover_hidden_by_keyboard() && !window.last_input_was_touch()
     }
 }
 
@@ -5365,6 +5374,44 @@ struct ScrollHandleState {
     scroll_to_bottom: bool,
     overflow: Point<Overflow>,
     active_item: Option<ScrollActiveItem>,
+    end_anchor: Option<EndAnchor>,
+    /// The vertical offset and furthest offset the last layout left, for the end anchor.
+    end_anchor_mark: Option<(Pixels, Pixels)>,
+}
+
+/// Keeps a vertically scrolling element at its end while it shows that end: when what it
+/// holds grows or the element comes out shorter, the end stays in view on that same layout.
+/// Set with [`ScrollHandle::set_end_anchor`].
+///
+/// The element counts as showing its end when the last layout left it there, to within a
+/// hundredth of a pixel, or to within half a pixel and its content has grown since. Anything
+/// that moved the offset since that layout (the wheel, [`ScrollHandle::set_offset`], an item
+/// scrolled into view) wins over the anchor for that layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EndAnchor {
+    /// Whether content that fits, with nowhere to scroll, counts as showing its end, as does
+    /// an element not laid out yet. Off, the first content taller than the element is shown
+    /// from its top.
+    pub keeps_content_that_fits: bool,
+}
+
+impl EndAnchor {
+    /// Whether an element the last layout left at `offset`, of a furthest `max_offset`, goes
+    /// to its end now that its offset is `current` and it can go as far as `new_max_offset`.
+    pub fn is_kept_at_end(
+        &self,
+        offset: Pixels,
+        max_offset: Pixels,
+        current: Pixels,
+        new_max_offset: Pixels,
+    ) -> bool {
+        let can_show_end = max_offset > px(0.) || self.keeps_content_that_fits;
+        let from_end = max_offset + offset;
+        let is_unmoved = (current - offset).abs() < px(0.01);
+        let was_at_end = from_end < px(0.01);
+        let was_near_end = from_end <= px(0.5) && new_max_offset > max_offset;
+        can_show_end && is_unmoved && (was_at_end || was_near_end)
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -5560,6 +5607,12 @@ impl ScrollHandle {
             None => Some(active_item),
         };
         state.active_item = active_item;
+    }
+
+    /// Keeps the element at its end while it shows that end, or stops, with `None`. See
+    /// [`EndAnchor`]. Moves nothing by itself, so it may be set on every render.
+    pub fn set_end_anchor(&self, end_anchor: Option<EndAnchor>) {
+        self.0.borrow_mut().end_anchor = end_anchor;
     }
 
     /// Scrolls to the bottom of the content on the next prepaint.

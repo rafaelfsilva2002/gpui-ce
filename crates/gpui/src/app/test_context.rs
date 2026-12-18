@@ -241,6 +241,13 @@ impl TestAppContext {
         self.app.borrow_mut().mode = GpuiMode::Test { skip_drawing: true };
     }
 
+    /// Draws windows only when the platform asks for a frame, as a running app does, instead
+    /// of as soon as a view is notified, for the rest of the test. For tests of what each
+    /// frame shows.
+    pub fn draw_only_on_frame_requests(&mut self) {
+        self.app.borrow_mut().mode = GpuiMode::Production;
+    }
+
     /// Creates a context with seed `0` that isn't tied to a test function.
     ///
     /// Use this in doctests and in code that runs outside `#[gpui::test]`.
@@ -605,6 +612,17 @@ impl TestAppContext {
     ) {
         self.test_platform
             .simulate_display_refresh_interval_change(display_id, refresh_interval);
+    }
+
+    /// Simulates the display with `display_id` reporting whether it changes its refresh rate
+    /// by itself.
+    pub fn simulate_display_variable_refresh_rate(
+        &self,
+        display_id: DisplayId,
+        has_variable_refresh_rate: Option<bool>,
+    ) {
+        self.test_platform
+            .simulate_display_variable_refresh_rate(display_id, has_variable_refresh_rate);
     }
 
     /// Simulates visible viewport changes without resizing the window's layout area.
@@ -1074,6 +1092,25 @@ impl VisualTestContext {
     /// [`TestWindow::traffic_light_position`].
     pub fn traffic_light_position(&self) -> Option<crate::Point<crate::Pixels>> {
         self.cx.test_window(self.window).traffic_light_position()
+    }
+
+    /// Delivers a frame request to this window, as the platform's display link does, then
+    /// runs pending tasks.
+    pub fn simulate_frame_request(&mut self) {
+        self.cx
+            .test_window(self.window)
+            .simulate_frame_request(crate::RequestFrameOptions::default());
+        self.background_executor.run_until_parked();
+    }
+
+    /// How many frames GPUI presented to this window so far, redrawn or not.
+    pub fn presented_frame_count(&self) -> usize {
+        self.cx.test_window(self.window).presented_frame_count()
+    }
+
+    /// How many quads the frame GPUI presented to this window last held, if it presented one.
+    pub fn last_presented_quad_count(&self) -> Option<usize> {
+        self.cx.test_window(self.window).last_presented_quad_count()
     }
 
     /// Runs `f` with the window and the app. This doesn't run pending tasks.

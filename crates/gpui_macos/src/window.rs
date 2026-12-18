@@ -1,7 +1,8 @@
 use crate::{
-    MacDisplay, TISCopyCurrentKeyboardInputSource, TISGetInputSourceProperty, WindowFrameSource,
-    events::platform_input_from_native, kTISPropertyInputSourceIsASCIICapable,
-    kTISPropertyInputSourceType, kTISTypeKeyboardInputMode, renderer,
+    FrameDemand, IdlePark, MacDisplay, TISCopyCurrentKeyboardInputSource,
+    TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
+    kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
+    renderer,
 };
 #[cfg(any(test, feature = "test-support"))]
 use anyhow::Result;
@@ -923,6 +924,8 @@ struct MacWindowState {
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: Option<WindowFrameSource>,
+    frame_demand: Arc<FrameDemand>,
+    idle_park: IdlePark,
     renderer: renderer::Renderer,
     /// Forces an uncached scene after GPU recovery or a transient presentation failure.
     force_render_pending: bool,
@@ -1105,6 +1108,8 @@ impl MacWindowState {
 
     fn start_display_link(&mut self) {
         self.stop_display_link();
+        self.frame_demand.set_parked(false);
+        self.idle_park.reset();
         unsafe {
             if !self
                 .native_window
@@ -1372,6 +1377,8 @@ impl MacWindow {
                 cursor_style: CursorStyle::Arrow,
                 cursor_visible,
                 frame_source: None,
+                frame_demand: Arc::default(),
+                idle_park: IdlePark::default(),
                 renderer,
                 force_render_pending: false,
                 request_frame_callback: None,
@@ -2479,6 +2486,35 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().request_frame_callback = Some(callback);
     }
 
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let (demand, executor, closed) = {
+            let this = self.0.lock();
+            (
+                this.frame_demand.clone(),
+                this.foreground_executor.clone(),
+                this.closed.clone(),
+            )
+        };
+        // Weak: the waker is stored in the window's invalidator, which the frame callback
+        // this state holds captures, so a strong reference would leak the window on close.
+        let state = Arc::downgrade(&self.0);
+        Some(Rc::new(move || {
+            if !demand.note_demand() {
+                return;
+            }
+            let (state, closed) = (state.clone(), closed.clone());
+            // On the next turn of the main loop: the waker can run while this window's lock
+            // is held further up the stack, and the frame it leads to stays paced by vsync.
+            executor
+                .spawn(async move {
+                    if let Some(state) = state.upgrade() {
+                        if_window_not_closed(closed, || state.lock().start_display_link());
+                    }
+                })
+                .detach();
+        }))
+    }
+
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
         self.0.as_ref().lock().event_callback = Some(callback);
     }
@@ -2581,6 +2617,9 @@ impl PlatformWindow for MacWindow {
 
     fn draw(&self, scene: &gpui::Scene) {
         let mut this = self.0.lock();
+        if this.frame_demand.note_demand() {
+            this.start_display_link();
+        }
         #[cfg(feature = "wgpu")]
         if this.renderer.draw(scene) {
             this.force_render_pending = true;
@@ -3978,7 +4017,16 @@ extern "C" fn step(view: *mut c_void) {
             request.signal_source = signal_source;
             drop(lock);
             callback(request);
-            window_state.lock().request_frame_callback = Some(callback);
+            lock = window_state.lock();
+            lock.request_frame_callback = Some(callback);
+        }
+        let was_busy = lock.frame_demand.take_busy();
+        if lock
+            .idle_park
+            .should_park_after_tick(was_busy, std::time::Instant::now())
+        {
+            lock.stop_display_link();
+            lock.frame_demand.set_parked(true);
         }
     }
 }

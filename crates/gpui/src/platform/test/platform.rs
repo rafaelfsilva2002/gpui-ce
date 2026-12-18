@@ -188,6 +188,19 @@ impl TestPlatform {
         self.report_displays_changed();
     }
 
+    pub(crate) fn simulate_display_variable_refresh_rate(
+        &self,
+        display_id: DisplayId,
+        has_variable_refresh_rate: Option<bool>,
+    ) {
+        for display in self.displays.borrow_mut().iter_mut() {
+            if display.id() == display_id {
+                display.has_variable_refresh_rate = has_variable_refresh_rate;
+            }
+        }
+        self.report_displays_changed();
+    }
+
     fn report_displays_changed(&self) {
         let callback = self.displays_changed_callback.borrow_mut().take();
         if let Some(mut callback) = callback {

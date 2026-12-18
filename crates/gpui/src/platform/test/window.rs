@@ -53,6 +53,8 @@ pub(crate) struct TestWindowState {
     frame_wake_count: Rc<Cell<usize>>,
     frame_scheduled: bool,
     frame_callback_pending: bool,
+    presented_frames: usize,
+    last_presented_quads: Option<usize>,
     input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
@@ -166,6 +168,8 @@ impl TestWindow {
             frame_wake_count: Rc::new(Cell::new(0)),
             frame_scheduled: false,
             frame_callback_pending: false,
+            presented_frames: 0,
+            last_presented_quads: None,
             input_handler: None,
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
@@ -350,6 +354,16 @@ impl TestWindow {
         drop(lock);
         callback(options);
         self.0.lock().request_frame_callback = Some(callback);
+    }
+
+    /// How many frames GPUI presented to this window so far, redrawn or not.
+    pub fn presented_frame_count(&self) -> usize {
+        self.0.lock().presented_frames
+    }
+
+    /// How many quads the frame GPUI presented last held, if it presented one.
+    pub fn last_presented_quad_count(&self) -> Option<usize> {
+        self.0.lock().last_presented_quads
     }
 
     /// Delivers `event` to the window's input callback, as the OS does for a key or mouse event.
@@ -699,6 +713,8 @@ impl PlatformWindow for TestWindow {
         let mut state = self.0.lock();
         state.frame_callback_pending = true;
         state.frame_scheduled = true;
+        state.presented_frames += 1;
+        state.last_presented_quads = Some(scene.quads.len());
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
         if let Some(renderer) = &mut state.renderer {
             renderer.render_scene(scene, device_size).warn_on_err();

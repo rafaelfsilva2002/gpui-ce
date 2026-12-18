@@ -451,6 +451,7 @@ pub(crate) struct InputSnapshot {
     mouse_position: Point<Pixels>,
     modifiers: Modifiers,
     modality: crate::window::InputModality,
+    hover_hidden_by_keyboard: bool,
 }
 
 impl InputSnapshot {
@@ -460,6 +461,7 @@ impl InputSnapshot {
             mouse_position: window.mouse_position,
             modifiers: window.modifiers,
             modality: window.last_input_modality,
+            hover_hidden_by_keyboard: window.hover_hidden_by_keyboard,
         }
     }
 
@@ -467,7 +469,8 @@ impl InputSnapshot {
         (!self.reads.contains(InputReads::POINTER) || self.mouse_position == window.mouse_position)
             && (!self.reads.contains(InputReads::MODIFIERS) || self.modifiers == window.modifiers)
             && (!self.reads.contains(InputReads::MODALITY)
-                || self.modality == window.last_input_modality)
+                || (self.modality == window.last_input_modality
+                    && self.hover_hidden_by_keyboard == window.hover_hidden_by_keyboard))
     }
 }
 

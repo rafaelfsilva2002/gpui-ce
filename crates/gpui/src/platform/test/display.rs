@@ -11,6 +11,7 @@ pub(crate) struct TestDisplay {
     uuid: uuid::Uuid,
     bounds: Bounds<Pixels>,
     pub(crate) refresh_interval: Option<Duration>,
+    pub(crate) has_variable_refresh_rate: Option<bool>,
 }
 
 impl TestDisplay {
@@ -25,6 +26,7 @@ impl TestDisplay {
             uuid: uuid::Uuid::new_v4(),
             bounds: Bounds::from_corners(Point::default(), Point::new(px(1920.), px(1080.))),
             refresh_interval: Some(Duration::from_secs(1) / 60),
+            has_variable_refresh_rate: None,
         }
     }
 }
@@ -44,5 +46,9 @@ impl PlatformDisplay for TestDisplay {
 
     fn refresh_interval(&self) -> Option<Duration> {
         self.refresh_interval
+    }
+
+    fn has_variable_refresh_rate(&self) -> Option<bool> {
+        self.has_variable_refresh_rate
     }
 }

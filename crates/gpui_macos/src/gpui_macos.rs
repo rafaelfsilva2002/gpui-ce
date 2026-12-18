@@ -8,6 +8,7 @@ mod display;
 mod display_link;
 mod drag_content;
 mod events;
+mod frame_pump;
 mod haptic_feedback;
 mod keyboard;
 mod pasteboard;
@@ -30,6 +31,7 @@ mod window_appearance;
 
 pub(crate) use display::*;
 pub(crate) use display_link::*;
+pub(crate) use frame_pump::*;
 pub(crate) use gpui_apple::MacTextSystem;
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;
