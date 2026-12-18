@@ -1046,6 +1046,36 @@ impl VisualTestContext {
             .set_start_external_drag_result(result);
     }
 
+    /// Every menu for a text field this window was asked to show, oldest first.
+    pub fn text_menus(&self) -> Vec<crate::TestTextMenu> {
+        self.cx.test_window(self.window).text_menus()
+    }
+
+    /// Closes the menu for a text field shown last, as the user does by picking the entry at
+    /// `picked`, or nothing. Returns `false` when no menu is showing. Runs pending tasks.
+    pub fn simulate_text_menu_pick(&mut self, picked: Option<usize>) -> bool {
+        let answered = self
+            .cx
+            .test_window(self.window)
+            .simulate_text_menu_pick(picked);
+        self.background_executor.run_until_parked();
+        answered
+    }
+
+    /// Whether this window's system title bar is hidden. See
+    /// [`TestWindow::titlebar_appears_transparent`].
+    pub fn titlebar_appears_transparent(&self) -> bool {
+        self.cx
+            .test_window(self.window)
+            .titlebar_appears_transparent()
+    }
+
+    /// Where this window's macOS traffic lights were asked to go. See
+    /// [`TestWindow::traffic_light_position`].
+    pub fn traffic_light_position(&self) -> Option<crate::Point<crate::Pixels>> {
+        self.cx.test_window(self.window).traffic_light_position()
+    }
+
     /// Runs `f` with the window and the app. This doesn't run pending tasks.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
         self.cx

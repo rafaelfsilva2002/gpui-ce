@@ -54,6 +54,7 @@ pub(crate) struct TestPlatform {
         Option<Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>>,
     weak: Weak<Self>,
     menus: RefCell<Vec<OwnedMenu>>,
+    windows: RefCell<Vec<OpenedWindow>>,
     pub(crate) app_lifecycle_callback: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>>,
     pub(crate) memory_warning_callback: RefCell<Option<Box<dyn FnMut()>>>,
 }
@@ -230,6 +231,7 @@ impl TestPlatform {
             text_system,
             headless_renderer_factory,
             menus: Default::default(),
+            windows: Default::default(),
             app_lifecycle_callback: Default::default(),
             memory_warning_callback: Default::default(),
         })
@@ -350,6 +352,25 @@ impl TestPlatform {
         _answers: &[PromptButton],
     ) -> oneshot::Receiver<usize> {
         oneshot::channel().1
+    }
+
+    /// Where a popup of `size` goes on the screen, as macOS places one: by
+    /// [`crate::popup::PopupOptions::place`] within its parent's display.
+    fn place_popup(
+        &self,
+        popup: &crate::popup::PopupOptions,
+        size: crate::Size<crate::Pixels>,
+    ) -> Result<crate::Bounds<crate::Pixels>> {
+        let parent = self
+            .windows
+            .borrow()
+            .iter()
+            .find(|opened| opened.handle == popup.parent)
+            .and_then(|opened| opened.state.upgrade())
+            .ok_or_else(|| anyhow::anyhow!("popup parent window not found"))?;
+        let parent = parent.lock();
+        let anchor_rect = popup.anchor_rect + parent.bounds.origin;
+        Ok(popup.place(size, anchor_rect, parent.display_bounds()))
     }
 
     pub(crate) fn set_active_window(&self, window: Option<TestWindow>) {
@@ -570,6 +591,14 @@ impl Platform for TestPlatform {
             Some(factory) => factory()?,
             None => None,
         };
+        let mut params = params;
+        let is_popup = matches!(
+            params.kind,
+            crate::WindowKind::PopUp | crate::WindowKind::AnchoredPopup(_)
+        );
+        if let crate::WindowKind::AnchoredPopup(popup) = &params.kind {
+            params.bounds = self.place_popup(popup, params.bounds.size)?;
+        }
         let window = TestWindow::new(
             handle,
             params,
@@ -578,6 +607,13 @@ impl Platform for TestPlatform {
                 .unwrap_or_else(|| Rc::new(TestDisplay::new())),
             renderer,
         );
+        let mut windows = self.windows.borrow_mut();
+        windows.retain(|opened| opened.state.strong_count() > 0);
+        windows.push(OpenedWindow {
+            handle,
+            state: Rc::downgrade(&window.0),
+            is_popup,
+        });
         Ok(Box::new(window))
     }
 
@@ -716,8 +752,31 @@ impl Platform for TestPlatform {
         *self.menus.borrow_mut() = menus.into_iter().map(|menu| menu.owned()).collect()
     }
 
+    /// The menus as the menu bar shows them: like macOS, an entry for
+    /// [`OsAction::ToggleFullScreen`](crate::OsAction::ToggleFullScreen) is named for whether
+    /// the main window fills the display: the active one, or else the last opened that is
+    /// not a popup.
     fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        Some(self.menus.borrow().clone())
+        let mut menus = self.menus.borrow().clone();
+        let main_window = self
+            .active_window
+            .borrow()
+            .clone()
+            .map(|window| window.0)
+            .or_else(|| {
+                let windows = self.windows.borrow();
+                let mut opened = windows.iter().rev().filter(|opened| !opened.is_popup);
+                opened.find_map(|opened| opened.state.upgrade())
+            });
+        if let Some(window) = main_window {
+            let name = if window.lock().is_fullscreen {
+                "Exit Full Screen"
+            } else {
+                "Enter Full Screen"
+            };
+            name_full_screen_entries(&mut menus, name);
+        }
+        Some(menus)
     }
 
     fn set_dock_menu(&self, _menu: Vec<crate::MenuItem>, _keymap: &Keymap) {}
@@ -818,5 +877,30 @@ impl PlatformKeyboardLayout for TestKeyboardLayout {
 
     fn name(&self) -> &str {
         "zed.keyboard.example"
+    }
+}
+
+/// A window the test platform opened, kept until it is let go of.
+struct OpenedWindow {
+    handle: AnyWindowHandle,
+    state: Weak<Mutex<super::window::TestWindowState>>,
+    is_popup: bool,
+}
+
+fn name_full_screen_entries(menus: &mut [OwnedMenu], name: &str) {
+    for menu in menus {
+        for item in &mut menu.items {
+            match item {
+                crate::OwnedMenuItem::Action {
+                    name: entry_name,
+                    os_action: Some(crate::OsAction::ToggleFullScreen),
+                    ..
+                } => *entry_name = name.to_owned(),
+                crate::OwnedMenuItem::Submenu(submenu) => {
+                    name_full_screen_entries(std::slice::from_mut(submenu), name)
+                }
+                _ => {}
+            }
+        }
     }
 }

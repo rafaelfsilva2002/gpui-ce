@@ -15,10 +15,10 @@ use crate::{
     ScaledFilter, ScaledPixels, Scene, Shadow, SharedString, Size, StrikethroughStyle, Style,
     SubpixelSprite, SubscriberSet, Subscription, SystemWindowTab, SystemWindowTabController,
     TabStopMap, TaffyLayoutEngine, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Transition, TransitionState, Underline, UnderlineStyle, UnicodeBidi, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowInsets,
-    WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TitlebarOptions,
+    TransformationMatrix, Transition, TransitionState, Underline, UnderlineStyle, UnicodeBidi,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer},
     interactive::TouchEvent,
     point, px, rems, size, transparent_black,
@@ -3910,6 +3910,37 @@ impl Window {
     #[cfg(target_os = "macos")]
     pub fn set_traffic_light_position(&self, position: Point<Pixels>) {
         self.platform_window.set_traffic_light_position(position);
+    }
+
+    /// Shows or hides the system's title bar of the open window, as
+    /// [`WindowOptions::titlebar`] does when it opens, and sets its title when `titlebar`
+    /// names one. The window keeps its size, its place and whether it fills the display.
+    ///
+    /// Hiding it extends the content under the bar, where the macOS traffic lights go to
+    /// `traffic_light_position`; showing it gives them back their own place. macOS and
+    /// Windows; elsewhere only the title changes.
+    pub fn set_titlebar(&mut self, titlebar: TitlebarOptions) {
+        if let Some(title) = &titlebar.title {
+            self.set_window_title(title);
+        }
+        self.platform_window.set_titlebar(&titlebar);
+    }
+
+    /// Shows the platform's own menu for a text field at `position`, in window coordinates:
+    /// `entries` first, in the caller's words, then whatever the platform offers for
+    /// `selected_text` (on macOS, Look Up, Translate, Services and the like, as the system
+    /// adds them). The receiver gets the index in `entries` of the entry picked, or `None`.
+    ///
+    /// Returns `None` where the platform has no such menu (everywhere but macOS and the test
+    /// platform), so the caller draws its own.
+    pub fn show_text_menu(
+        &self,
+        position: Point<Pixels>,
+        entries: Vec<crate::TextMenuEntry>,
+        selected_text: Option<String>,
+    ) -> Option<futures::channel::oneshot::Receiver<Option<usize>>> {
+        self.platform_window
+            .show_text_menu(position, entries, selected_text)
     }
 
     /// Sets the application identifier that the platform uses to group and match windows.

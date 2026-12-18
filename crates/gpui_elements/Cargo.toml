@@ -56,6 +56,10 @@ name = "inline_text_test_platform"
 path = "tests/inline_text_test_platform.rs"
 
 [[test]]
+name = "window_chrome"
+path = "tests/window_chrome.rs"
+
+[[test]]
 name = "retained_paragraph"
 path = "tests/retained_paragraph.rs"
 

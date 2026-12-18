@@ -13,8 +13,9 @@ use gpui::{
     Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowKind, WindowParams, WindowVisibility, point, px, size,
+    SharedString, Size, SystemWindowTab, TitlebarOptions, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
+    WindowVisibility, point, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -507,6 +508,21 @@ unsafe fn build_classes() {
                 sel!(characterIndexForPoint:),
                 character_index_for_point as unsafe extern "C" fn(_, _, _) -> _,
             );
+
+            // NSServicesMenuRequestor: the selected text goes to services, and AppKit
+            // completes a text field's contextual menu with its own items for it.
+            decl.add_method(
+                sel!(validRequestorForSendType:returnType:),
+                valid_requestor_for_types as unsafe extern "C" fn(_, _, _, _) -> _,
+            );
+            decl.add_method(
+                sel!(writeSelectionToPasteboard:types:),
+                write_selection_to_pasteboard as unsafe extern "C" fn(_, _, _, _) -> _,
+            );
+            decl.add_method(
+                sel!(readSelectionFromPasteboard:),
+                read_selection_from_pasteboard as unsafe extern "C" fn(_, _, _) -> _,
+            );
             decl.register() as *const AnyClass
         };
         BLURRED_VIEW_CLASS = {
@@ -957,6 +973,8 @@ struct MacWindowState {
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<ObjcId>,
+    // The text a menu for a text field shows its system items for, while it shows.
+    text_menu_selection: Option<String>,
 }
 
 impl MacWindowState {
@@ -1272,8 +1290,7 @@ impl MacWindow {
                 WindowKind::Normal => {
                     msg_send![&*WINDOW_CLASS, alloc]
                 }
-                // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
-                // for exhaustiveness.
+                // An `AnchoredPopup` is a pop-up placed from its parent (`attach_popup`).
                 WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
                     style_mask |= NSWindowStyleMask::NonactivatingPanel;
                     msg_send![&*PANEL_CLASS, alloc]
@@ -1399,6 +1416,7 @@ impl MacWindow {
                 closed: Arc::new(AtomicBool::new(false)),
                 accesskit_adapter: None,
                 sheet_parent: None,
+                text_menu_selection: None,
             }));
             let mut window = Self(state, marker);
 
@@ -1477,8 +1495,7 @@ impl MacWindow {
                         let _: () = msg_send![native_window, setTabbingIdentifier:NIL];
                     }
                 }
-                // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
-                // for exhaustiveness.
+                // An `AnchoredPopup` is a pop-up placed from its parent (`attach_popup`).
                 WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
                     add_mouse_tracking_area(
                         tracking_view,
@@ -1682,6 +1699,101 @@ fn if_window_not_closed(closed: Arc<AtomicBool>, f: impl FnOnce()) {
     }
 }
 
+/// The window and view of an open window, as a popup's parent.
+pub(crate) struct PopupParent {
+    native_window: ObjcId,
+    native_view: ObjcId,
+}
+
+impl MacWindow {
+    /// The window of the app's whose handle is `handle`, if it is open.
+    pub(crate) fn find_parent(handle: AnyWindowHandle) -> Option<PopupParent> {
+        // SAFETY: on the main thread; only windows of gpui's own classes carry its state.
+        unsafe {
+            let app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let windows: ObjcId = msg_send![app, windows];
+            let count: NSUInteger = msg_send![windows, count];
+            (0..count).find_map(|index| {
+                let window: ObjcId = msg_send![windows, objectAtIndex: index];
+                let is_ours: Bool = msg_send![window, isKindOfClass: WINDOW_CLASS];
+                let is_our_panel: Bool = msg_send![window, isKindOfClass: PANEL_CLASS];
+                if !is_ours.as_bool() && !is_our_panel.as_bool() {
+                    return None;
+                }
+                let state = get_window_state(&*window);
+                let state = state.lock();
+                (state.handle == handle).then(|| PopupParent {
+                    native_window: state.native_window,
+                    native_view: state.native_view.as_ptr(),
+                })
+            })
+        }
+    }
+
+    /// Places this popup of `size` for `popup` on the screen, from where `parent` is, and
+    /// makes it a child of `parent`, so it moves with it and stays above it. It takes the
+    /// keyboard only if asked: keys keep going to the parent.
+    pub(crate) fn attach_popup(
+        &self,
+        popup: &gpui::popup::PopupOptions,
+        parent: PopupParent,
+        size: Size<Pixels>,
+    ) {
+        let native_window = self.0.lock().native_window;
+        // SAFETY: on the main thread, with both windows open; a view's rect is converted to
+        // its window's and then to the screen's, which is y-up: negated, it is y-down.
+        unsafe {
+            let view_bounds: Objc2NSRect = msg_send![parent.native_view, bounds];
+            let in_window: Objc2NSRect = msg_send![
+                parent.native_view,
+                convertRect: view_bounds,
+                toView: NIL
+            ];
+            let on_screen: Objc2NSRect =
+                msg_send![parent.native_window, convertRectToScreen: in_window];
+            let top_left = point(
+                px(on_screen.origin.x as f32),
+                px(-((on_screen.origin.y + on_screen.size.height) as f32)),
+            );
+            let screen = parent.native_window.screen();
+            let visible: Objc2NSRect = if screen.is_null() {
+                on_screen
+            } else {
+                screen.visibleFrame()
+            };
+            let room = Bounds::new(
+                point(
+                    px(visible.origin.x as f32),
+                    px(-((visible.origin.y + visible.size.height) as f32)),
+                ),
+                size_of(visible.size.width as f32, visible.size.height as f32),
+            );
+            let placed = popup.place(size, popup.anchor_rect + top_left, room);
+            let frame = Objc2NSRect::new(
+                Objc2NSPoint::new(
+                    f64::from(placed.origin.x.as_f32()),
+                    -f64::from((placed.origin.y + placed.size.height).as_f32()),
+                ),
+                NSSize::new(
+                    f64::from(placed.size.width.as_f32()),
+                    f64::from(placed.size.height.as_f32()),
+                ),
+            );
+            let _: () = msg_send![native_window, setBecomesKeyOnlyIfNeeded: Bool::new(true)];
+            native_window.setFrame_display_(frame, Bool::new(true));
+            let _: () = msg_send![
+                parent.native_window,
+                addChildWindow: native_window,
+                ordered: NSWindowOrderingMode::Above
+            ];
+        }
+    }
+}
+
+fn size_of(width: f32, height: f32) -> Size<Pixels> {
+    size(px(width), px(height))
+}
+
 impl PlatformWindow for MacWindow {
     fn bounds(&self) -> Bounds<Pixels> {
         self.0.as_ref().lock().bounds()
@@ -1861,6 +1973,101 @@ impl PlatformWindow for MacWindow {
         let mut state = self.0.lock();
         state.traffic_light_position = Some(position);
         state.move_traffic_light();
+    }
+
+    fn set_titlebar(&self, titlebar: &TitlebarOptions) {
+        let state = self.0.clone();
+        let appears_transparent = titlebar.appears_transparent;
+        let traffic_light_position = titlebar.traffic_light_position;
+        let (foreground_executor, closed) = {
+            let this = self.0.lock();
+            (this.foreground_executor.clone(), this.closed.clone())
+        };
+        // On the next turn of the main loop: AppKit resizes the content view as the style
+        // changes, and the window's own callbacks take the state's lock.
+        foreground_executor
+            .spawn(async move {
+                if_window_not_closed(closed, move || {
+                    let (native_window, native_view, is_fullscreen) = {
+                        let mut lock = state.lock();
+                        lock.transparent_titlebar = appears_transparent;
+                        // Back to the system's place while the bar they were moved for is
+                        // still there; captured afresh under the next bar.
+                        lock.restore_traffic_light();
+                        lock.traffic_light_position = None;
+                        (
+                            lock.native_window,
+                            lock.native_view.as_ptr(),
+                            lock.is_fullscreen(),
+                        )
+                    };
+                    unsafe {
+                        let was_key = native_window.isKeyWindow().as_bool();
+                        let mut style_mask = native_window.styleMask();
+                        style_mask.set(NSWindowStyleMask::FullSizeContentView, appears_transparent);
+                        native_window.setStyleMask_(style_mask);
+                        // In full screen the bar is the system's until the window leaves it,
+                        // which then applies `transparent_titlebar`.
+                        if !is_fullscreen {
+                            native_window
+                                .setTitlebarAppearsTransparent_(Bool::new(appears_transparent));
+                        }
+                        let visibility = if appears_transparent {
+                            NSWindowTitleVisibility::Hidden
+                        } else {
+                            NSWindowTitleVisibility::Visible
+                        };
+                        let _: () = msg_send![native_window, setTitleVisibility: visibility];
+                        if was_key {
+                            let _: () = msg_send![native_window, makeKeyWindow];
+                            native_window.makeFirstResponder_(native_view.cast());
+                        }
+                    }
+                    let mut lock = state.lock();
+                    lock.traffic_light_position = traffic_light_position;
+                    lock.move_traffic_light();
+                })
+            })
+            .detach();
+    }
+
+    fn show_text_menu(
+        &self,
+        position: Point<Pixels>,
+        entries: Vec<gpui::TextMenuEntry>,
+        selected_text: Option<String>,
+    ) -> Option<oneshot::Receiver<Option<usize>>> {
+        let (answer, picked) = oneshot::channel();
+        let state = self.0.clone();
+        let (foreground_executor, closed) = {
+            let this = self.0.lock();
+            (this.foreground_executor.clone(), this.closed.clone())
+        };
+        // On the next turn of the main loop, with no lock held: the menu runs its own loop,
+        // in which the view is asked for its text and the window keeps drawing.
+        foreground_executor
+            .spawn(async move {
+                if_window_not_closed(closed, move || {
+                    let (native_window, native_view) = {
+                        let mut lock = state.lock();
+                        lock.text_menu_selection = selected_text;
+                        (lock.native_window, lock.native_view)
+                    };
+                    // SAFETY: the window is not closed, and these are its window and view.
+                    let chosen = unsafe {
+                        crate::text_menu::pop_up_text_menu(
+                            &*native_window,
+                            native_view.as_ref(),
+                            position,
+                            &entries,
+                        )
+                    };
+                    state.lock().text_menu_selection = None;
+                    answer.send(chosen).ok();
+                })
+            })
+            .detach();
+        Some(picked)
     }
 
     fn scale_factor(&self) -> f32 {
@@ -3870,6 +4077,77 @@ unsafe extern "C" fn insert_text(
             input_handler.replace_text_in_range(replacement_range, &text)
         });
     }
+}
+
+/// The text selected in the view's text input, or the one a menu for a text field shows its
+/// system items for.
+fn selected_text(this: &Objc2Object) -> Option<String> {
+    let selected = with_input_handler(this, |input_handler| {
+        let range = input_handler.selected_text_range(false)?.range;
+        if range.is_empty() {
+            return None;
+        }
+        input_handler.text_for_range(range, &mut None)
+    })
+    .flatten();
+    selected.or_else(|| {
+        let window_state = unsafe { get_window_state(this) };
+        let text = window_state.lock().text_menu_selection.clone();
+        text
+    })
+}
+
+unsafe extern "C" fn valid_requestor_for_types(
+    this: &Objc2Object,
+    _: Sel,
+    send_type: ObjcId,
+    return_type: ObjcId,
+) -> ObjcId {
+    let is_asked = !send_type.is_null() || !return_type.is_null();
+    // SAFETY: AppKit passes each type as nil or an NSString.
+    let can_send = unsafe { crate::text_menu::is_plain_text_or_none(send_type) }
+        && (send_type.is_null() || selected_text(this).is_some_and(|text| !text.is_empty()));
+    let can_take = unsafe { crate::text_menu::is_plain_text_or_none(return_type) }
+        && (return_type.is_null() || with_input_handler(this, |_| ()).is_some());
+    if is_asked && can_send && can_take {
+        return this as *const Objc2Object as ObjcId;
+    }
+    // SAFETY: NSResponder's own answer, which asks the next responder.
+    unsafe {
+        msg_send![
+            super(this, class!(NSView)),
+            validRequestorForSendType: send_type,
+            returnType: return_type
+        ]
+    }
+}
+
+unsafe extern "C" fn write_selection_to_pasteboard(
+    this: &Objc2Object,
+    _: Sel,
+    pasteboard: ObjcId,
+    _types: ObjcId,
+) -> Bool {
+    let Some(text) = selected_text(this) else {
+        return Bool::NO;
+    };
+    // SAFETY: AppKit passes an NSPasteboard.
+    Bool::new(unsafe { crate::text_menu::write_plain_text(pasteboard, &text) })
+}
+
+unsafe extern "C" fn read_selection_from_pasteboard(
+    this: &Objc2Object,
+    _: Sel,
+    pasteboard: ObjcId,
+) -> Bool {
+    // SAFETY: AppKit passes an NSPasteboard.
+    let Some(text) = (unsafe { crate::text_menu::read_plain_text(pasteboard) }) else {
+        return Bool::NO;
+    };
+    let replaced = with_input_handler(this, |input_handler| {
+        input_handler.replace_text_in_range(None, &text)
+    });
+    Bool::new(replaced.is_some())
 }
 
 unsafe extern "C" fn set_marked_text(

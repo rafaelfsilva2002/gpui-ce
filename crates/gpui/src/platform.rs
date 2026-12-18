@@ -1,6 +1,7 @@
 mod app_menu;
 mod keyboard;
 mod keystroke;
+mod text_menu;
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 #[expect(missing_docs)]
@@ -89,6 +90,7 @@ use uuid::Uuid;
 pub use app_menu::*;
 pub use keyboard::*;
 pub use keystroke::*;
+pub use text_menu::*;
 
 /// Whether the platform is presenting a window's frames.
 ///
@@ -184,7 +186,7 @@ pub enum ActivationPolicy {
 pub(crate) use test::*;
 
 #[cfg(any(test, feature = "test-support"))]
-pub use test::{TestDispatcher, TestScreenCaptureSource, TestScreenCaptureStream};
+pub use test::{TestDispatcher, TestScreenCaptureSource, TestScreenCaptureStream, TestTextMenu};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use tests::TestTextSystem;
@@ -1617,6 +1619,26 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Moves the traffic-light buttons to `position`, in logical pixels. macOS only.
     #[cfg(target_os = "macos")]
     fn set_traffic_light_position(&self, _position: Point<Pixels>) {}
+    /// Applies `titlebar` to the open window, as [`WindowOptions::titlebar`] does when a
+    /// window opens: the system's title bar is shown or hidden, and the macOS traffic lights
+    /// moved or given back their own place. The title is the caller's to set. macOS and
+    /// Windows; elsewhere nothing changes.
+    fn set_titlebar(&self, _titlebar: &TitlebarOptions) {}
+
+    /// Shows the platform's own menu for a text field at `position`, in window coordinates,
+    /// with `entries` first and the platform's items for `selected_text` after them. The
+    /// receiver gets the index in `entries` of the entry picked, or `None` when the menu
+    /// closed with nothing of the caller's picked.
+    ///
+    /// Returns `None` where the platform has no such menu, so the caller draws its own.
+    fn show_text_menu(
+        &self,
+        _position: Point<Pixels>,
+        _entries: Vec<TextMenuEntry>,
+        _selected_text: Option<String>,
+    ) -> Option<futures::channel::oneshot::Receiver<Option<usize>>> {
+        None
+    }
     /// Show the platform character palette.
     ///
     /// The default implementation logs a warning when the backend does not

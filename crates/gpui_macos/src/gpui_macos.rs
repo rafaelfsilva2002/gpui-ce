@@ -12,6 +12,7 @@ mod haptic_feedback;
 mod keyboard;
 mod pasteboard;
 mod system_notifications;
+mod text_menu;
 
 #[cfg(feature = "screen-capture")]
 mod screen_capture;

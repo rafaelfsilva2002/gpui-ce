@@ -1,7 +1,7 @@
 use bitflags::bitflags;
 use thiserror::Error;
 
-use crate::{AnyWindowHandle, Bounds, Pixels, Point, util::FluentBuilder};
+use crate::{AnyWindowHandle, Bounds, Pixels, Point, Size, point, util::FluentBuilder};
 
 /// Describes where a native popup goes, relative to a rectangle on its parent window.
 ///
@@ -16,8 +16,13 @@ use crate::{AnyWindowHandle, Bounds, Pixels, Point, util::FluentBuilder};
 /// The popup's size comes from `window_bounds` in [`WindowOptions`](crate::WindowOptions).
 /// Wayland uses only the size, not the origin. All coordinates are in logical pixels.
 ///
-/// Native popups are available on Wayland only. On macOS, Windows, X11 and the web, opening one
+/// Native popups are available on Wayland and macOS. On Windows, X11 and the web, opening one
 /// returns a [`PopupNotSupportedError`] and you can draw the same content in the window instead.
+///
+/// On macOS the popup is a child window of its parent, so it moves with it, placed by
+/// [`PopupOptions::place`] within the visible part of the parent's display. It never takes
+/// the keyboard: keys keep going to the parent window, and [`PopupOptions::grab`] is not
+/// applied, so closing the popup is up to you.
 ///
 /// Pass the parent window and anchor rectangle to [`PopupOptions::new`], then chain setters to
 /// configure placement and input grabbing.
@@ -103,6 +108,156 @@ impl PopupOptions {
     }
 }
 
+impl PopupOptions {
+    /// Where a popup of `size` goes for `anchor_rect` within `room`, as the platform places it
+    /// where it does the placing itself (macOS and the test platform): at the
+    /// [`Self::anchor`] point of `anchor_rect`, extending towards [`Self::gravity`], moved by
+    /// [`Self::offset`], then, on each axis where it would leave `room`, flipped, slid or
+    /// shrunk as [`Self::constraint_adjustment`] allows, in that order.
+    ///
+    /// `anchor_rect` and `room` are in one space with y growing downwards: on macOS, the
+    /// screen, with `room` the visible part of the parent window's display.
+    pub fn place(
+        &self,
+        size: Size<Pixels>,
+        anchor_rect: Bounds<Pixels>,
+        room: Bounds<Pixels>,
+    ) -> Bounds<Pixels> {
+        let adjustment = self.constraint_adjustment;
+        let (x, width) = place_on_axis(
+            Axis {
+                anchor_start: anchor_rect.origin.x,
+                anchor_length: anchor_rect.size.width,
+                anchor_side: horizontal_side(self.anchor_point()),
+                gravity_side: horizontal_side(self.gravity_direction()),
+                offset: self.offset.x,
+                room_start: room.origin.x,
+                room_length: room.size.width,
+            },
+            size.width,
+            [
+                adjustment.contains(PopupConstraintAdjustment::FLIP_X),
+                adjustment.contains(PopupConstraintAdjustment::SLIDE_X),
+                adjustment.contains(PopupConstraintAdjustment::RESIZE_X),
+            ],
+        );
+        let (y, height) = place_on_axis(
+            Axis {
+                anchor_start: anchor_rect.origin.y,
+                anchor_length: anchor_rect.size.height,
+                anchor_side: vertical_side(self.anchor_point()),
+                gravity_side: vertical_side(self.gravity_direction()),
+                offset: self.offset.y,
+                room_start: room.origin.y,
+                room_length: room.size.height,
+            },
+            size.height,
+            [
+                adjustment.contains(PopupConstraintAdjustment::FLIP_Y),
+                adjustment.contains(PopupConstraintAdjustment::SLIDE_Y),
+                adjustment.contains(PopupConstraintAdjustment::RESIZE_Y),
+            ],
+        );
+        Bounds::new(point(x, y), Size { width, height })
+    }
+
+    /// The anchor as a (horizontal, vertical) pair of signs: -1 start, 0 middle, 1 end.
+    fn anchor_point(&self) -> (i8, i8) {
+        match self.anchor {
+            PopupAnchor::Center => (0, 0),
+            PopupAnchor::Top => (0, -1),
+            PopupAnchor::Bottom => (0, 1),
+            PopupAnchor::Left => (-1, 0),
+            PopupAnchor::Right => (1, 0),
+            PopupAnchor::TopLeft => (-1, -1),
+            PopupAnchor::BottomLeft => (-1, 1),
+            PopupAnchor::TopRight => (1, -1),
+            PopupAnchor::BottomRight => (1, 1),
+        }
+    }
+
+    /// The gravity as a (horizontal, vertical) pair of signs: -1 towards the start, 0
+    /// centred, 1 towards the end.
+    fn gravity_direction(&self) -> (i8, i8) {
+        match self.gravity {
+            PopupGravity::Center => (0, 0),
+            PopupGravity::Top => (0, -1),
+            PopupGravity::Bottom => (0, 1),
+            PopupGravity::Left => (-1, 0),
+            PopupGravity::Right => (1, 0),
+            PopupGravity::TopLeft => (-1, -1),
+            PopupGravity::BottomLeft => (-1, 1),
+            PopupGravity::TopRight => (1, -1),
+            PopupGravity::BottomRight => (1, 1),
+        }
+    }
+}
+
+fn horizontal_side((horizontal, _): (i8, i8)) -> i8 {
+    horizontal
+}
+
+fn vertical_side((_, vertical): (i8, i8)) -> i8 {
+    vertical
+}
+
+/// One axis of a popup's placement.
+struct Axis {
+    anchor_start: Pixels,
+    anchor_length: Pixels,
+    anchor_side: i8,
+    gravity_side: i8,
+    offset: Pixels,
+    room_start: Pixels,
+    room_length: Pixels,
+}
+
+impl Axis {
+    fn start_of(&self, length: Pixels, anchor_side: i8, gravity_side: i8) -> Pixels {
+        let anchor = match anchor_side {
+            -1 => self.anchor_start,
+            1 => self.anchor_start + self.anchor_length,
+            _ => self.anchor_start + self.anchor_length / 2.,
+        };
+        let start = match gravity_side {
+            -1 => anchor - length,
+            1 => anchor,
+            _ => anchor - length / 2.,
+        };
+        start + self.offset
+    }
+
+    fn fits(&self, start: Pixels, length: Pixels) -> bool {
+        start >= self.room_start && start + length <= self.room_start + self.room_length
+    }
+}
+
+/// Where a popup of `length` starts on `axis`, and its length there, flipped, slid and
+/// shrunk as `[flip, slide, resize]` allow.
+fn place_on_axis(axis: Axis, length: Pixels, [flip, slide, resize]: [bool; 3]) -> (Pixels, Pixels) {
+    let mut start = axis.start_of(length, axis.anchor_side, axis.gravity_side);
+    if axis.fits(start, length) {
+        return (start, length);
+    }
+    if flip {
+        let flipped = axis.start_of(length, -axis.anchor_side, -axis.gravity_side);
+        if axis.fits(flipped, length) {
+            return (flipped, length);
+        }
+    }
+    let room_end = axis.room_start + axis.room_length;
+    if slide {
+        start = start.min(room_end - length).max(axis.room_start);
+    }
+    let mut length = length;
+    if resize {
+        let end = (start + length).min(room_end);
+        start = start.max(axis.room_start);
+        length = (end - start).max(Pixels::ZERO);
+    }
+    (start, length)
+}
+
 impl FluentBuilder for PopupOptions {}
 
 /// The point of the anchor rectangle that a popup is anchored to.
@@ -180,7 +335,7 @@ bitflags! {
 /// Returned when a platform can't open a native popup window.
 ///
 /// Opening a [`WindowKind::AnchoredPopup`](crate::WindowKind::AnchoredPopup) window fails with
-/// this error on macOS, Windows, X11 and the web. Wayland supports native popups.
+/// this error on Windows, X11 and the web. Wayland and macOS support native popups.
 ///
 /// Native popups are separate from gpui's in-window popovers, which are drawn as elements inside
 /// an existing window. To show a popup on every platform, catch this error and draw the same

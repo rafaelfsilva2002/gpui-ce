@@ -57,11 +57,26 @@ pub(crate) struct TestWindowState {
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
     visible: bool,
-    is_fullscreen: bool,
+    pub(crate) is_fullscreen: bool,
     scale_factor: f32,
     appearance: WindowAppearance,
     external_drags: Vec<crate::ExternalDragPayload>,
     start_external_drag_result: bool,
+    titlebar_appears_transparent: bool,
+    traffic_light_position: Option<Point<Pixels>>,
+    text_menus: Vec<TestTextMenu>,
+    text_menu_answer: Option<futures::channel::oneshot::Sender<Option<usize>>>,
+}
+
+/// A menu for a text field a window was asked to show, as the test platform keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestTextMenu {
+    /// Where the menu was asked for, in window coordinates.
+    pub position: Point<Pixels>,
+    /// The caller's entries, in order.
+    pub entries: Vec<crate::TextMenuEntry>,
+    /// The text the platform's own items would act on.
+    pub selected_text: Option<String>,
 }
 
 /// A window on the test platform. Tests use it to play the part of the operating system.
@@ -94,6 +109,12 @@ impl HasDisplayHandle for TestWindow {
     }
 }
 
+impl TestWindowState {
+    pub(crate) fn display_bounds(&self) -> Bounds<Pixels> {
+        self.display.bounds()
+    }
+}
+
 impl TestWindow {
     pub(crate) fn new(
         handle: AnyWindowHandle,
@@ -102,6 +123,14 @@ impl TestWindow {
         display: Rc<dyn PlatformDisplay>,
         renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     ) -> Self {
+        let titlebar_appears_transparent = params
+            .titlebar
+            .as_ref()
+            .is_none_or(|titlebar| titlebar.appears_transparent);
+        let traffic_light_position = params
+            .titlebar
+            .as_ref()
+            .and_then(|titlebar| titlebar.traffic_light_position);
         let sprite_atlas: Arc<dyn PlatformAtlas> = match &renderer {
             Some(r) => r.sprite_atlas(),
             None => Arc::new(HeadlessAtlas::default()),
@@ -147,6 +176,10 @@ impl TestWindow {
             appearance: WindowAppearance::Light,
             external_drags: Vec::new(),
             start_external_drag_result: false,
+            titlebar_appears_transparent,
+            traffic_light_position,
+            text_menus: Vec::new(),
+            text_menu_answer: None,
         })))
     }
     /// Runs the frame callback if GPUI has requested a frame. Returns whether a frame ran.
@@ -358,6 +391,31 @@ impl TestWindow {
     pub fn set_start_external_drag_result(&self, result: bool) {
         self.0.lock().start_external_drag_result = result;
     }
+
+    /// Every menu for a text field this window was asked to show, oldest first.
+    pub fn text_menus(&self) -> Vec<TestTextMenu> {
+        self.0.lock().text_menus.clone()
+    }
+
+    /// Closes the menu for a text field shown last, as the user does by picking the entry at
+    /// `picked` or by picking nothing (`None`). Returns `false` when no menu is showing.
+    pub fn simulate_text_menu_pick(&self, picked: Option<usize>) -> bool {
+        let Some(answer) = self.0.lock().text_menu_answer.take() else {
+            return false;
+        };
+        answer.send(picked).is_ok()
+    }
+
+    /// Whether the system's title bar is hidden, with the content under where it was: as
+    /// the window was opened, or as [`crate::Window::set_titlebar`] last asked.
+    pub fn titlebar_appears_transparent(&self) -> bool {
+        self.0.lock().titlebar_appears_transparent
+    }
+
+    /// Where the macOS traffic lights were last asked to go, if anywhere but their own place.
+    pub fn traffic_light_position(&self) -> Option<Point<Pixels>> {
+        self.0.lock().traffic_light_position
+    }
 }
 
 impl PlatformWindow for TestWindow {
@@ -504,6 +562,35 @@ impl PlatformWindow for TestWindow {
     }
 
     fn set_app_id(&mut self, _app_id: &str) {}
+
+    #[cfg(target_os = "macos")]
+    fn set_traffic_light_position(&self, position: Point<Pixels>) {
+        self.0.lock().traffic_light_position = Some(position);
+    }
+
+    fn show_text_menu(
+        &self,
+        position: Point<Pixels>,
+        entries: Vec<crate::TextMenuEntry>,
+        selected_text: Option<String>,
+    ) -> Option<futures::channel::oneshot::Receiver<Option<usize>>> {
+        let (answer, picked) = futures::channel::oneshot::channel();
+        let mut state = self.0.lock();
+        state.text_menus.push(TestTextMenu {
+            position,
+            entries,
+            selected_text,
+        });
+        // A menu shows alone, as the system's does: a new one closes the one before.
+        state.text_menu_answer = Some(answer);
+        Some(picked)
+    }
+
+    fn set_titlebar(&self, titlebar: &crate::TitlebarOptions) {
+        let mut state = self.0.lock();
+        state.titlebar_appears_transparent = titlebar.appears_transparent;
+        state.traffic_light_position = titlebar.traffic_light_position;
+    }
 
     fn set_background_appearance(&self, _background: WindowBackgroundAppearance) {}
 

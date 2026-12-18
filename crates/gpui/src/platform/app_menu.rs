@@ -197,8 +197,8 @@ impl MenuItem {
     /// Returns an entry like [`Self::action`], tagged with the standard command it stands for.
     ///
     /// On macOS, Cut, Copy, Paste and Select All are sent to the responder chain, so the
-    /// focused text view handles them. Undo, Redo and entries without an `OsAction` dispatch
-    /// `action` as usual.
+    /// focused text view handles them, and Toggle Full Screen is sent to the window. Undo,
+    /// Redo and entries without an `OsAction` dispatch `action` as usual.
     pub fn os_action(
         name: impl Into<SharedString>,
         action: impl Action,
@@ -375,7 +375,8 @@ impl Clone for OwnedMenuItem {
 ///
 /// Tag a menu entry with one of these using [`MenuItem::os_action`], so the operating system can
 /// route the command the way it does for other apps. On macOS, the entry's action is still
-/// dispatched for Undo and Redo, and the system handles Cut, Copy, Paste and Select All.
+/// dispatched for Undo and Redo, and the system handles Cut, Copy, Paste, Select All and
+/// Toggle Full Screen.
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum OsAction {
     /// The Cut command.
@@ -395,6 +396,13 @@ pub enum OsAction {
 
     /// The Redo command.
     Redo,
+
+    /// The command that makes the window fill the display, or gives the display back.
+    ///
+    /// On macOS the entry is the system's own: it is sent to the window, which names it
+    /// "Enter Full Screen" or "Exit Full Screen" as it is, and the system adds no entry of
+    /// its own beside it to a menu titled "View".
+    ToggleFullScreen,
 }
 
 pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {

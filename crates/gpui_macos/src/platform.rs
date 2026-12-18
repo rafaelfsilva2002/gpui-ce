@@ -13,7 +13,6 @@ use gpui::{
     OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
     PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Result, SystemMenuType, Task,
     ThermalState, WindowAppearance, WindowKind, WindowParams, WindowingRequest,
-    popup::PopupNotSupportedError,
 };
 use gpui_apple::{
     AppleActivity, AppleDispatcher, keychain,
@@ -398,6 +397,7 @@ impl MacPlatform {
                     Some(gpui::OsAction::Copy) => Some(objc2::sel!(copy:)),
                     Some(gpui::OsAction::Paste) => Some(objc2::sel!(paste:)),
                     Some(gpui::OsAction::SelectAll) => Some(objc2::sel!(selectAll:)),
+                    Some(gpui::OsAction::ToggleFullScreen) => Some(objc2::sel!(toggleFullScreen:)),
                     // "undo:" and "redo:" are always disabled in our case, as
                     // we don't have a NSTextView/NSTextField to enable them on.
                     Some(gpui::OsAction::Undo) => Some(objc2::sel!(handleGPUIMenuItem:)),
@@ -778,11 +778,16 @@ impl Platform for MacPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
-        // Native popups are not implemented on macOS yet. Rejecting lets callers fall back to
-        // gpui's in-window popovers.
-        if let WindowKind::AnchoredPopup(_) = options.kind {
-            return Err(PopupNotSupportedError.into());
-        }
+        // A popup is placed from its parent, which has to be there before anything opens.
+        let popup = match &options.kind {
+            WindowKind::AnchoredPopup(popup) => {
+                let parent = MacWindow::find_parent(popup.parent)
+                    .ok_or_else(|| anyhow::anyhow!("popup parent window not found"))?;
+                Some((popup.clone(), parent))
+            }
+            _ => None,
+        };
+        let popup_size = options.bounds.size;
 
         let (cursor_visible, foreground_executor, background_executor, renderer_context) = {
             let guard = self.0.lock();
@@ -800,7 +805,7 @@ impl Platform for MacPlatform {
             false,
             options.use_display_p3,
         )?;
-        Ok(Box::new(MacWindow::open(
+        let window = MacWindow::open(
             handle,
             options,
             cursor_visible,
@@ -808,7 +813,11 @@ impl Platform for MacPlatform {
             background_executor,
             renderer,
             self.1,
-        )))
+        );
+        if let Some((popup, parent)) = popup {
+            window.attach_popup(&popup, parent, popup_size);
+        }
+        Ok(Box::new(window))
     }
 
     fn window_appearance(&self) -> WindowAppearance {
