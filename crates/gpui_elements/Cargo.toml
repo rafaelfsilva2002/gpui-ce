@@ -44,6 +44,14 @@ name = "editable_text_looks"
 path = "tests/editable_text_looks.rs"
 
 [[test]]
+name = "inline_text"
+path = "tests/inline_text.rs"
+
+[[test]]
+name = "inline_text_test_platform"
+path = "tests/inline_text_test_platform.rs"
+
+[[test]]
 name = "retained_paragraph"
 path = "tests/retained_paragraph.rs"
 

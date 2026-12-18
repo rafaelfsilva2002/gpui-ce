@@ -33,7 +33,7 @@ use crate::{HighlightStyle, StyledText, hsla};
 use crate::{
     Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, AppContext, Bounds, ClickEvent,
     CursorStyle, DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
-    FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
+    FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId, Hsla,
     InspectorElementId, IntoElement, IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton,
     KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent, MouseButton,
     MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent,
@@ -54,6 +54,7 @@ use std::{
     fmt::Debug,
     marker::PhantomData,
     mem,
+    ops::Range,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -62,8 +63,10 @@ use std::{
 use super::ImageCacheProvider;
 
 mod inline;
+mod inline_text;
 pub(crate) use inline::InlineContent;
 use inline::InlineDivFrameState;
+pub use inline_text::{INLINE_BOX_CHARACTER, InlineTextHandle};
 #[cfg(feature = "stacker")]
 type StackSafe<T> = stacksafe::StackSafe<T>;
 #[cfg(not(feature = "stacker"))]
@@ -2602,6 +2605,8 @@ pub fn div() -> Div {
         prepaint_listener: None,
         image_cache: None,
         prepaint_order_fn: None,
+        tracked_inline_text: None,
+        inline_text_highlight: None,
     }
 }
 
@@ -2616,9 +2621,31 @@ pub struct Div {
     prepaint_listener: Option<Box<dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static>>,
     image_cache: Option<Box<dyn ImageCacheProvider>>,
     prepaint_order_fn: Option<Box<dyn Fn(&mut Window, &mut App) -> SmallVec<[usize; 8]>>>,
+    tracked_inline_text: Option<InlineTextHandle>,
+    inline_text_highlight: Option<(Range<usize>, Hsla)>,
 }
 
 impl Div {
+    /// Records into `handle`, at each prepaint, the paragraphs this div lays out from its inline
+    /// children, so their text can be hit tested and measured: a caret under the pointer, the
+    /// word under a double click, the boxes a range covers.
+    ///
+    /// Only a block or inline div that lays out its own paragraphs records any; one whose
+    /// children are flex or grid items, or whose text an ancestor's paragraph takes in,
+    /// records none.
+    pub fn track_inline_text(mut self, handle: &InlineTextHandle) -> Self {
+        self.tracked_inline_text = Some(handle.clone());
+        self
+    }
+
+    /// Paints `range` of this div's inline text, as an [`InlineTextHandle`] counts it, in
+    /// `color`: behind the glyphs, over the run backgrounds and the inline boxes, one box per
+    /// visual row, each as tall as its row. Use it to show a selection.
+    pub fn inline_text_highlight(mut self, range: Range<usize>, color: impl Into<Hsla>) -> Self {
+        self.inline_text_highlight = Some((range, color.into()));
+        self
+    }
+
     /// Runs `listener` after the children have been prepainted, with their bounds in order.
     ///
     /// Use it to record where children ended up, for example to scroll to one of them later. The bounds are in window
@@ -2872,6 +2899,7 @@ impl Element for Div {
         }
 
         request_layout.contents_in_parent_paragraph = window.current_inline_fragments.is_some();
+        let tracked_inline_text = self.tracked_inline_text.clone();
 
         let content_size = if let Some(inline) = request_layout.standalone_inline() {
             inline.prepare_layout(
@@ -2952,8 +2980,14 @@ impl Element for Div {
                         };
 
                         window.with_element_offset(scroll_offset, |window| {
+                            if let Some(handle) = tracked_inline_text.as_ref() {
+                                handle.set(Vec::new());
+                            }
                             if let Some(inline) = request_layout.standalone_inline_mut() {
                                 inline.record_paragraph_origins(window);
+                                if let Some(handle) = tracked_inline_text.as_ref() {
+                                    handle.set(inline.placed_paragraphs(window));
+                                }
                                 prepaint_children(
                                     &mut self.children,
                                     inline_order.as_deref(),
@@ -3024,7 +3058,7 @@ impl Element for Div {
                     }
 
                     if let Some(inline) = request_layout.standalone_inline() {
-                        inline.paint_paragraphs(window, cx);
+                        inline.paint_paragraphs(self.inline_text_highlight.as_ref(), window, cx);
                     }
                 },
             )

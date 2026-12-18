@@ -2358,6 +2358,37 @@ mod tests {
         }
     }
 
+    /// The caret stops of an inline test layout: each letter as wide as its UTF-16 units of
+    /// `em_width`, and a stop after the boxes at its index, as the glyphs are moved.
+    fn test_inline_caret_layout(
+        request: InlineLayoutRequest<'_>,
+        em_width: Pixels,
+        offset: Pixels,
+        size: Size<Pixels>,
+    ) -> TestPlatformTextLayout {
+        let box_advance = |index: usize| {
+            request
+                .boxes
+                .iter()
+                .filter(|inline_box| inline_box.index <= index)
+                .map(|inline_box| inline_box.size.width)
+                .sum::<Pixels>()
+        };
+        let mut position = Pixels::ZERO;
+        let mut stops = vec![(0, offset + box_advance(0))];
+        for (index, character) in request.text.char_indices() {
+            position += em_width * character.len_utf16() as f32;
+            let end = index + character.len_utf8();
+            stops.push((end, offset + position + box_advance(end)));
+        }
+
+        TestPlatformTextLayout {
+            text: request.text.to_owned(),
+            stops,
+            size,
+        }
+    }
+
     impl PlatformTextSystem for TestTextSystem {
         fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
             Ok(())
@@ -2532,6 +2563,12 @@ mod tests {
                 .fold(request.line_height, Pixels::max);
             let positioned_boxes = position_test_inline_boxes(request, em_width, baseline);
             add_test_inline_box_advances(&mut layout, request);
+            layout.platform_layout = Arc::new(test_inline_caret_layout(
+                request,
+                em_width,
+                layout.visual_lines[0].offset,
+                size(layout.width, request.font_size),
+            ));
             let line_width = request
                 .options
                 .wrap_width

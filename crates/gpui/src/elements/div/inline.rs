@@ -1,13 +1,14 @@
+use super::inline_text::{PlacedParagraph, local_range};
 use crate::elements::div::ScrollHandle;
 use crate::elements::text::{
     TruncationCandidate, text_layout_fits, truncate_with_measured_candidates,
 };
 use crate::taffy::MeasureKey;
 use crate::{
-    App, AvailableSpace, Bounds, Display, InlineBidiScope, InlineBoxRequest, InlineLayout,
-    InlineLayoutRequest, InlineTextMetrics, InlineTextStyle, LayoutId, Pixels, Point, Position,
-    SharedString, Size, Style, TextLayout, TextLayoutTruncation, TextRun, TextStyle, UnicodeBidi,
-    Window, WindowTextSystem, place_inline_layout, size,
+    App, AvailableSpace, Bounds, Display, Hsla, InlineBidiScope, InlineBoxRequest, InlineLayout,
+    InlineLayoutRequest, InlineTextMetrics, InlineTextStyle, LayoutId, PaintQuad, Pixels, Point,
+    Position, SharedString, Size, Style, TextLayout, TextLayoutTruncation, TextRun, TextStyle,
+    UnicodeBidi, Window, WindowTextSystem, place_inline_layout, size,
 };
 
 use collections::FxHashMap;
@@ -660,7 +661,45 @@ impl InlineDivFrameState {
         }
     }
 
-    pub(super) fn paint_paragraphs(&self, window: &mut Window, cx: &mut App) {
+    fn place(paragraph: &InlineParagraph, window: &Window) -> Option<PlacedParagraph> {
+        let measurement = paragraph.measurement()?;
+        let layout = measurement.layout.clone();
+        let placement =
+            place_inline_layout(paragraph.paint_origin, layout.alignment_offset, window);
+        Some(PlacedParagraph {
+            origin: paragraph.paint_origin + placement.delta,
+            text: measurement.document.text.clone().into(),
+            box_indices: measurement
+                .document
+                .boxes
+                .iter()
+                .map(|inline_box| inline_box.index)
+                .collect(),
+            layout,
+        })
+    }
+
+    /// The measured paragraphs where prepaint placed them, for an [`InlineTextHandle`].
+    ///
+    /// [`InlineTextHandle`]: super::InlineTextHandle
+    pub(super) fn placed_paragraphs(&self, window: &Window) -> Vec<PlacedParagraph> {
+        self.paragraphs
+            .iter()
+            .filter_map(|paragraph| Self::place(paragraph, window))
+            .collect()
+    }
+
+    /// Paints each paragraph and, behind its glyphs but over its run backgrounds and the
+    /// boxes in it, `highlight`: a range of the text an [`InlineTextHandle`] reads, in a color.
+    ///
+    /// [`InlineTextHandle`]: super::InlineTextHandle
+    pub(super) fn paint_paragraphs(
+        &self,
+        highlight: Option<&(Range<usize>, Hsla)>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut start = 0;
         for paragraph in &self.paragraphs {
             let Some(measurement) = paragraph.measurement() else {
                 continue;
@@ -670,6 +709,18 @@ impl InlineDivFrameState {
             layout
                 .paint_background(paragraph.paint_origin, window, cx)
                 .log_err();
+
+            if let Some((range, color)) = highlight
+                && let Some(placed) = Self::place(paragraph, window)
+            {
+                let local = local_range(range, start, placed.len());
+                start += placed.len() + 1;
+                if !local.is_empty() {
+                    for bounds in placed.range_bounds(local) {
+                        window.paint_quad(PaintQuad::new(bounds).background(*color));
+                    }
+                }
+            }
 
             layout.paint(paragraph.paint_origin, window, cx).log_err();
         }
