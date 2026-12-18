@@ -169,10 +169,12 @@ mod element;
 mod history;
 pub use history::*;
 mod layout;
+mod looks;
 mod state;
 mod storage;
 
 pub use caret::*;
 pub use element::*;
+pub use looks::EditableTextLook;
 pub use state::*;
 pub use storage::*;

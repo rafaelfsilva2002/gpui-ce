@@ -40,6 +40,10 @@ name = "switch"
 path = "examples/switch.rs"
 
 [[test]]
+name = "editable_text_looks"
+path = "tests/editable_text_looks.rs"
+
+[[test]]
 name = "retained_paragraph"
 path = "tests/retained_paragraph.rs"
 
@@ -68,6 +72,13 @@ version = "1.10"
 
 [dependencies.web-time]
 version = "1.1.0"
+
+[dev-dependencies.gpui]
+version = "0.3.0"
+features = ["test-support"]
+default-features = false
+package = "gpui-ce"
+path = "../gpui"
 
 [dev-dependencies.gpui_parley]
 version = "0.3.0"

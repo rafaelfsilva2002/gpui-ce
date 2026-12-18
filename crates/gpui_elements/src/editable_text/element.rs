@@ -2,6 +2,7 @@ use crate::editable_text::{
     BLINK_INTERVAL_500MS, Caret, EditableTextState,
     actions::{DEFAULT_INPUT_CONTEXT, EditableTextActionElement, EditableTextActionHandler},
     layout::{EditableTextLayoutKey, EditableTextLayoutResult, EditableTextLayoutState},
+    looks::{EditableTextLook, LooksFn, fit_looks, split_runs},
 };
 use gpui::{
     A11ySubtreeBuilder, App, Bounds, CaretPosition, CursorStyle, DefiniteLength, DispatchPhase,
@@ -34,6 +35,7 @@ pub fn editable_text(id: impl Into<ElementId>) -> EditableTextElement {
         caret_blink_interval: None,
         caret_width: px(2.),
         caret_height: relative(1.).into(),
+        looks: None,
     };
     this.interactivity.element_id = Some(id.into());
 
@@ -134,6 +136,7 @@ pub struct EditableTextElement {
     /// `relative(1.)`, which makes the caret as tall as the line.
     #[setters(generate, rename = "caret_h", into)]
     caret_height: DefiniteLength,
+    looks: Option<Rc<LooksFn>>,
 }
 
 /// EditableText styling that goes beyond what Style/StyleRefinement supports
@@ -206,6 +209,24 @@ impl EditableTextElement {
         self
     }
 
+    /// Lays looks over parts of the text, as [`StyledText`](gpui::StyledText) takes
+    /// highlights and font family overrides for static text.
+    ///
+    /// `looks` is handed the text being laid out, the same text the caret, the selection
+    /// and an input method's marked text are measured against, and answers looks over
+    /// UTF-8 byte ranges of it. It runs each time the element lays out, but not while the
+    /// placeholder is shown. Looks that are empty, outside the text, not on character
+    /// boundaries or over a look that starts before them are left out. A look may change the
+    /// weight, slant, width and family of the font, so the caret, the selection and hit
+    /// testing follow the widths it gives; every line keeps the element's line height.
+    pub fn looks(
+        mut self,
+        looks: impl Fn(&str) -> Vec<(Range<usize>, EditableTextLook)> + 'static,
+    ) -> Self {
+        self.looks = Some(Rc::new(looks));
+        self
+    }
+
     /// Sets the color of the underline under text that an input method editor
     /// (IME) is composing, such as Chinese, Japanese or Korean input.
     ///
@@ -247,10 +268,10 @@ impl EditableTextActionElement<EditableTextState> for EditableTextElement {
 struct PrelayoutState {
     state: Entity<EditableTextState>,
     prev_layout_state: EditableTextLayoutState,
-    prev_layout_key: Option<EditableTextLayoutKey>,
     storage_version: u16,
     show_placeholder: bool,
     text: Option<SharedString>,
+    looks: Arc<[(Range<usize>, EditableTextLook)]>,
     placeholder_color: Hsla,
     supports_multiline: bool,
     accepts_input: bool,
@@ -382,14 +403,20 @@ impl Element for EditableTextElement {
                 false => Some(direction_text.clone()),
                 true => self.placeholder.clone(),
             };
+            // Computed here, against the text this layout shapes, so that a range never
+            // lands on text from another frame.
+            let looks = match (&self.looks, show_placeholder) {
+                (Some(looks), false) => fit_looks(state.as_str(), looks(state.as_str())).into(),
+                _ => Arc::from([]),
+            };
 
             let prelayout = PrelayoutState {
                 state: entity.clone(),
                 prev_layout_state: state.layout_data.state,
-                prev_layout_key: state.layout_data.layout_key.clone(),
                 show_placeholder,
                 storage_version: state.version(),
                 text,
+                looks,
                 placeholder_color: self.colors.placeholder,
                 supports_multiline: self.supports_multiline,
                 accepts_input: self.accepts_input,
@@ -568,6 +595,14 @@ impl Element for EditableTextElement {
 
             // Actually draw the elements we constructed during prepaint
             if let Some(document) = prepaint.elements.document.take() {
+                let _ = document.paint_background(
+                    prepaint.interactivity.document_origin(),
+                    line_height,
+                    TextAlign::Left,
+                    Some(bounds),
+                    window,
+                    cx,
+                );
                 let _ = document.paint(
                     prepaint.interactivity.document_origin(),
                     line_height,
@@ -726,6 +761,7 @@ impl PrelayoutState {
                 ..text_style.clone()
             },
             source: text.clone(),
+            looks: self.looks.clone(),
             font_size,
             line_height,
             supports_multiline: self.supports_multiline,
@@ -737,7 +773,7 @@ impl PrelayoutState {
             // This is invoked sometime in the near future (before prepaint but not immediately),
             // so we avoid doing any pre-emptive work until the layout engine is ready.
             move |known_dimensions, available_space, window, cx| {
-                let runs = vec![gpui::TextRun {
+                let base = gpui::TextRun {
                     len: text.len(),
                     font: text_style.font(),
                     color,
@@ -745,7 +781,8 @@ impl PrelayoutState {
                     underline: None,
                     strikethrough: None,
                     letter_spacing: None,
-                }];
+                };
+                let runs = split_runs(&base, text.len(), &self.looks);
 
                 let wrap_width = TextLayout::evaluate_wrap_width(
                     &text_style.white_space,
@@ -772,11 +809,15 @@ impl PrelayoutState {
                     unicode_bidi,
                 };
 
-                if let Some(size) = self.prev_layout_state.size
+                // Compared with what was laid out last, not with what was there when this
+                // frame began: one frame can measure several times (a width probe, then the
+                // final width), and each measure replaces the document.
+                let last = &self.state.read(cx).layout_data;
+                if let Some(size) = last.state.size
                     && truncation.width.is_none()
-                    && self.storage_version == self.prev_layout_state.last_seen_storage_version
-                    && self.prev_layout_state.options == options
-                    && self.prev_layout_key.as_ref() == Some(&layout_key)
+                    && self.storage_version == last.state.last_seen_storage_version
+                    && last.state.options == options
+                    && last.layout_key.as_ref() == Some(&layout_key)
                 {
                     return size;
                 }

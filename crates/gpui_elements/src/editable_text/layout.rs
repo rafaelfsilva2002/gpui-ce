@@ -1,5 +1,6 @@
+use super::looks::EditableTextLook;
 use gpui::{Bounds, Pixels, Point, ShapedText, SharedString, Size, TextStyle};
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 /// Data used across successive layout requests to gauge whether layout must be recomputed.
 #[derive(Default, Clone, Copy)]
@@ -19,6 +20,8 @@ pub(super) struct EditableTextLayoutKey {
     /// The text style with the effective (placeholder or content) color applied.
     pub text_style: TextStyle,
     pub source: SharedString,
+    /// The looks laid over `source`.
+    pub looks: Arc<[(Range<usize>, EditableTextLook)]>,
     pub font_size: Pixels,
     pub line_height: Pixels,
     pub supports_multiline: bool,
