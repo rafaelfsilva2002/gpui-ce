@@ -46,7 +46,7 @@ package = "gpui_ce_render"
 path = "../gpui_render"
 
 [dependencies.wgsl-rs]
-version = "=0.1.0-beta.1"
+version = "=0.1.0-beta.6"
 features = ["validation"]
 default-features = false
 

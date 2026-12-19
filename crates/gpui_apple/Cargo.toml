@@ -48,7 +48,7 @@ package = "gpui_ce_render"
 path = "../gpui_render"
 
 [dependencies.wgsl-rs]
-version = "=0.1.0-beta.1"
+version = "=0.1.0-beta.6"
 features = ["validation"]
 default-features = false
 
@@ -67,7 +67,7 @@ package = "gpui_ce_collections"
 path = "../gpui_collections"
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.core-foundation]
-version = "=0.10.0"
+version = "=0.10.1"
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.core-foundation-sys]
 version = "0.8.6"
